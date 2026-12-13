@@ -8,19 +8,17 @@ import { mprisHelper } from "../runtime/mpris-helper.ts";
 import { steamToast } from "../widget/toast.ts";
 import { sameBounds, type Bounds } from "../widget/layout.ts";
 import { MprisBridge, type TrackState } from "../mpris/mpris.ts";
-import { MpvBridge } from "../playback/mpv.ts";
+import { MpvBridge, type PlaybackOptions } from "../playback/mpv.ts";
 import { MpdBridge } from "../playback/mpd.ts";
 import { WebPreloadBridge } from "../playback/web-preload.ts";
 import { SleepTimer, type SleepSnapshot } from "../playback/sleep-timer.ts";
 import { sleepGuardScript } from "../playback/sleep-player.ts";
-import { SNAPSHOT_SCRIPT } from "./player-access.ts";
 import { saveSession, readSession, clearSession } from "./session.ts";
 import { collectDiagnostics } from "../runtime/diagnostics.ts";
 import { CAPABILITIES_SCRIPT, type PlayerCapabilities } from "./capabilities.ts";
 import { GameProfileSession } from "../playback/game-profile.ts";
-import type { Command } from "../mpris/mpris-player.ts";
+import { commandScript, type Command } from "../mpris/mpris-player.ts";
 import { EXTERNAL_MUTE_SCRIPT } from "../playback/external-audio.ts";
-import { commandScript } from "../mpris/mpris-player.ts";
 import { parseLyrics, songLyricsScript, type SongLyrics } from "../now-playing/lyrics.ts";
 import { releasePlayerSession, preparePlayerTarget } from "./player-target.ts";
 import { evaluateInPlayer, tryEvaluateInPlayer, PLAYER_TARGET_MISSING } from "./player-target.ts";
@@ -30,6 +28,8 @@ import { uiScaleScript } from "./ui-scale.ts";
 import { RecognitionBridge } from "../recognition/recognition.ts";
 import { FullscreenButtonBridge } from "../fullscreen/fullscreen.ts";
 import { ViewBridges } from "./view-bridges.ts";
+import { PlaybackCoordinator } from "./playback-coordinator.ts";
+import { settingsEffectsFor } from "./settings-effects.ts";
 import { QualityBridge, type QualitySnapshot } from "../quality/quality.ts";
 import { TogetherBridge, type TogetherSnapshot } from "../together/together.ts";
 import { UnblockBridge } from "../unblock/unblock.ts";
@@ -121,31 +121,40 @@ export type PlayerSnapshot = {
 
 export class PlayerController {
   private readonly chrome = new PlayerChrome();
-  private readonly mpris = new MprisBridge(() => { this.open(); }, () => { this.close(); }, () =>
+  private readonly mpris: MprisBridge = new MprisBridge(() => { this.open(); }, () => { this.close(); }, () =>
     this.gameProfile.snapshot().muteNotifications || (this.settings.trackNotifyOnlyCollapsed && this.mode === "expanded" && !this.owner?.document.hidden) ? "none" : notificationModeFor(this.settings, "track"));
   private readonly unblock = new UnblockBridge(() => ({ enabled: this.settings.unblockEnabled, sources: this.settings.unblockSources }));
-  private readonly mpv: MpvBridge = new MpvBridge({
-    localDownloads: () => ({ enabled: this.settings.preferLocalDownloads, directory: this.settings.downloadDirectory }),
+  private readonly externalOptions: PlaybackOptions = {
     quality: () => this.settings.downloadQuality,
+    stopAfterTrack: () => this.sleep.snapshot().mode === "track",
+    resolveTrack: (quality, signal) => this.unblock.resolve(quality, undefined, signal),
+    holdWebDuringResolution: () => this.settings.unblockEnabled,
+    commandWeb: async command => Boolean(await tryEvaluateInPlayer(commandScript(command), { userGesture: true, awaitPromise: true })),
+  };
+  private readonly mpv: MpvBridge = new MpvBridge({
+    ...this.externalOptions,
+    localDownloads: () => ({ enabled: this.settings.preferLocalDownloads, directory: this.settings.downloadDirectory }),
     crossfade: () => this.sleep.snapshot().mode === "track" || this.settings.mpvTransitionMode === "none" ? "off"
       : this.settings.mpvTransitionMode === "crossfade" ? "standard" : this.settings.mpvCrossfade,
     transitionMode: () => this.settings.mpvTransitionMode,
     crossfadeSeconds: () => this.settings.mpvCrossfadeSeconds,
     preloadNext: () => this.sleep.snapshot().mode !== "track" && this.settings.preloadNext,
-    stopAfterTrack: () => this.sleep.snapshot().mode === "track",
     audioSettings: () => ({ loudness: this.settings.mpvLoudness, audioDevice: this.settings.audioOutputDevice }),
     resolveNextTrack: (quality, song, signal) => this.unblock.resolve(quality, song, signal),
-    resolveTrack: (quality, signal) => this.unblock.resolve(quality, undefined, signal),
-    holdWebDuringResolution: () => this.settings.unblockEnabled,
-    commandWeb: async command => Boolean(await tryEvaluateInPlayer(commandScript(command), { userGesture: true, awaitPromise: true })),
   });
   private readonly mpd = new MpdBridge({
+    ...this.externalOptions,
     settings: () => this.settings.mpd,
-    quality: () => this.settings.downloadQuality,
-    stopAfterTrack: () => this.sleep.snapshot().mode === "track",
-    resolveTrack: (quality, signal) => this.unblock.resolve(quality, undefined, signal),
-    holdWebDuringResolution: () => this.settings.unblockEnabled,
-    commandWeb: async command => Boolean(await tryEvaluateInPlayer(commandScript(command), { userGesture: true, awaitPromise: true })),
+  });
+  private readonly playback: PlaybackCoordinator = new PlaybackCoordinator({
+    backend: () => this.settings.playbackBackend,
+    hasView: () => this.view != null,
+    canPlay: () => this.restorePending == null && this.compatibility.capabilities?.playback !== false,
+    isLinux: () => /Linux/i.test(navigator.platform),
+    evaluate: tryEvaluateInPlayer,
+    mpris: this.mpris,
+    mpv: this.mpv,
+    mpd: this.mpd,
   });
   private readonly recognition = new RecognitionBridge({
     helper: mprisHelper,
@@ -156,18 +165,15 @@ export class PlayerController {
   private readonly fullscreenButton = new FullscreenButtonBridge();
   private readonly webPreload = new WebPreloadBridge(() => this.settings.playbackBackend === "web" && this.settings.preloadNext && this.sleep.snapshot().mode !== "track");
   private readonly sleep: SleepTimer = new SleepTimer({
-    state: async () => this.settings.playbackBackend === "mpv" ? this.mpv.snapshot()
-      : this.settings.playbackBackend === "mpd" ? this.mpd.snapshot()
-        : /Linux/i.test(navigator.platform) ? this.mpris.snapshot()
-          : await tryEvaluateInPlayer(SNAPSHOT_SCRIPT) as ReturnType<MprisBridge["snapshot"]> | null,
+    state: () => this.playback.readState("prefer-mpris"),
     pause: async () => { if (!await this.performCommand({ action: "pause" })) throw new Error("播放器没有响应暂停命令"); },
     volume: async value => { if (!await this.performCommand({ action: "volume", value })) throw new Error("播放器没有响应音量命令"); },
     guard: async id => {
       const result = this.loaded ? await tryEvaluateInPlayer(sleepGuardScript(id)) : null;
       if (id !== null && result !== true) throw new Error("无法设置网页停止保护，请等待播放器就绪后重试");
     },
-    prepareEnd: () => { this.webPreload.refresh(); if (this.settings.playbackBackend === "mpv") this.mpv.reconnect(); else if (this.settings.playbackBackend === "mpd") this.mpd.reconnect(); },
-    restoreEnd: () => { if (this.loaded && !this.shuttingDown) { this.webPreload.refresh(); if (this.settings.playbackBackend === "mpv") this.mpv.reconnect(); else if (this.settings.playbackBackend === "mpd") this.mpd.reconnect(); } },
+    prepareEnd: () => { this.webPreload.refresh(); this.playback.reconnect(); },
+    restoreEnd: () => { if (this.loaded && !this.shuttingDown) { this.webPreload.refresh(); this.playback.reconnect(); } },
     fadeSeconds: () => this.settings.sleepFadeSeconds,
   });
   private readonly quality = new QualityBridge();
@@ -184,10 +190,20 @@ export class PlayerController {
     notify: steamToast,
     storage: browserStorage(),
   }, (quality, song) => this.unblock.resolve(quality, song));
-  private readonly gameProfile = new GameProfileSession(async () => this.settings.playbackBackend === "mpv" ? this.mpv.snapshot()
-    : this.settings.playbackBackend === "mpd" ? this.mpd.snapshot()
-      : await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { fresh: true }) as ReturnType<MprisBridge["snapshot"]> | null,
-    command => this.performCommand(command));
+  private readonly gameProfile: GameProfileSession = new GameProfileSession(
+    () => this.playback.readState("fresh"),
+    command => this.performCommand(command),
+  );
+  private readonly settingsEffects = {
+    resetUnblock: () => this.unblock.reset(),
+    installUnblockPageHook: () => this.unblock.installPageHook(),
+    applyPlaybackBackend: () => this.applyPlaybackBackend(),
+    reconnectMpd: () => this.mpd.reconnect(),
+    reconnectMpv: () => this.mpv.reconnect(),
+    clearSession: () => clearSession(browserStorage()),
+    refreshWebPreload: () => this.webPreload.refresh(),
+    applyUiScale: () => this.applyUiScale(),
+  };
   private compatibility: PlayerSnapshot["compatibility"] = { capabilities: null, status: "打开播放器后检测网页兼容性", checkedAt: 0 };
   private capabilityBusy = false;
   private capabilityCandidate = "";
@@ -238,7 +254,6 @@ export class PlayerController {
   private lastRecoveryAt = 0;
   private lastSessionSaveAt = 0;
   private readonly steamSettings: SteamSettingsStatus | null;
-  private playbackEpoch = 0;
 
   constructor(steamSettings?: SteamSettingsStatus) {
     this.steamSettings = steamSettings ?? null;
@@ -314,15 +329,7 @@ export class PlayerController {
   updateSettings(patch: Partial<PlayerSettings>): PlayerSnapshot {
     this.settings = sanitizeSettings({ ...this.settings, ...patch });
     writeSettings(browserStorage(), this.settings);
-    if (patch.unblockEnabled != null || patch.unblockSources != null) this.unblock.reset();
-    if (patch.unblockEnabled != null || patch.unblockSources != null) void this.unblock.installPageHook();
-    if (patch.playbackBackend != null) this.applyPlaybackBackend();
-    if (patch.mpd != null) this.mpd.reconnect();
-    if (patch.mpvCrossfade != null || patch.mpvTransitionMode != null || patch.mpvCrossfadeSeconds != null || patch.preloadNext != null) this.mpv.reconnect();
-    if (patch.mpvLoudness != null || patch.audioOutputDevice != null) this.mpv.reconnect();
-    if (patch.restoreSession === false) clearSession(browserStorage());
-    if (patch.preloadNext != null || patch.playbackBackend != null || patch.unblockEnabled != null || patch.unblockSources != null) this.webPreload.refresh();
-    if (patch.uiScale != null) this.applyUiScale();
+    for (const effect of settingsEffectsFor(patch)) void this.settingsEffects[effect]();
     this.syncView(true, this.render());
     this.publish();
     return this.snapshot();
@@ -440,8 +447,7 @@ export class PlayerController {
   async diagnose(): Promise<string> { return collectDiagnostics(this.snapshot()); }
   repairPlayback(): void {
     this.mpris.reconnect();
-    if (this.settings.playbackBackend === "mpv") this.mpv.reconnect();
-    if (this.settings.playbackBackend === "mpd") this.mpd.reconnect();
+    this.playback.reconnect();
   }
 
   /** 歌曲面板直接读取当前播放后端，Web 播放不依赖 MPRIS 或 Linux。 */
@@ -449,8 +455,7 @@ export class PlayerController {
     if (this.shuttingDown || !this.loaded || !this.view) return null;
     const view = this.view;
     const backend = this.settings.playbackBackend;
-    const state = backend === "mpv" ? this.mpv.snapshot() : backend === "mpd" ? this.mpd.snapshot()
-      : await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { awaitPromise: true }) as TrackState | null;
+    const state = await this.playback.readState("page");
     return !this.shuttingDown && this.view === view && this.loaded && this.settings.playbackBackend === backend ? state : null;
   }
 
@@ -475,9 +480,7 @@ export class PlayerController {
 
   private async performCommand(command: Command, trackId?: string): Promise<boolean> {
     if (this.shuttingDown || !this.loaded) return false;
-    return this.settings.playbackBackend === "mpv" ? this.mpv.command(command)
-      : this.settings.playbackBackend === "mpd" ? this.mpd.command(command)
-        : Boolean(await tryEvaluateInPlayer(commandScript(command, trackId), { awaitPromise: true, userGesture: true }));
+    return this.playback.command(command, trackId);
   }
 
   open(): string {
@@ -795,7 +798,7 @@ export class PlayerController {
         if (!queue) { this.recoveryQueueRevision = ""; return; }
         const snapshot = { ...state.snapshot, queue };
         this.recoveryQueueRevision = state.queueRevision ?? "";
-        const external = this.settings.playbackBackend === "mpv" ? this.mpv.snapshot() : this.settings.playbackBackend === "mpd" ? this.mpd.snapshot() : null;
+        const external = this.playback.externalSnapshot();
         this.recoverySnapshot = external?.active ? { ...snapshot, position: external.position, playing: external.playbackStatus === "Playing" } : snapshot;
         this.recoverySnapshot = { ...this.recoverySnapshot, volume: this.gameProfile.recoveryVolume(this.sleep.recoveryVolume(this.recoverySnapshot.volume)) };
         if (this.settings.restoreSession && Date.now() - this.lastSessionSaveAt >= 10000) {
@@ -943,22 +946,7 @@ export class PlayerController {
   }
 
   private applyPlaybackBackend(): void {
-    const epoch = ++this.playbackEpoch;
-    if (this.restorePending != null || this.compatibility.capabilities?.playback === false) return;
-    if (this.view != null && this.settings.playbackBackend !== "web") {
-      const selected = this.settings.playbackBackend === "mpd" ? this.mpd : this.mpv;
-      const previous = this.settings.playbackBackend === "mpd" ? this.mpv : this.mpd;
-      // 先结束旧后端的页面清理，避免它把新后端的静音和按键钩子撤掉。
-      previous.setEnabled(false);
-      void previous.whenStopped().then(() => {
-        if (epoch !== this.playbackEpoch || this.view == null || (this.settings.playbackBackend === "mpd" ? this.mpd : this.mpv) !== selected
-          || this.settings.playbackBackend === "web") return;
-        this.mpris.setExternalPlayback(selected);
-        selected.setEnabled(true);
-      });
-      return;
-    }
-    this.stopExternalPlayback();
+    this.playback.apply();
   }
 
   private applyUiScale(): void {
@@ -969,10 +957,7 @@ export class PlayerController {
 
   /** 播放器没了就得把音频还给页面，并让 MPRIS 回到直接读页面状态。 */
   private stopExternalPlayback(restoreWeb = true): void {
-    this.playbackEpoch++;
-    this.mpris.setExternalPlayback(null);
-    this.mpv.setEnabled(false, restoreWeb);
-    this.mpd.setEnabled(false, restoreWeb);
+    this.playback.stop(restoreWeb);
   }
 
   // 直接复用 render() 已经算好的 bounds：排一次界面要对整个客户端文档做一次遍历，

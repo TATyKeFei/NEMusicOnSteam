@@ -1,7 +1,7 @@
 export const PANEL_STYLE = `
 .nemusic-now-playing {
   box-sizing: border-box; width: 368px; padding: 18px;
-  background: #20232b; color: #f1f2f5; border: 1px solid #42454f; border-radius: 8px;
+  background: #20232b; color: #f1f2f5; border: 0; border-radius: 0;
   box-shadow: 0 12px 40px #0009; font: 13px/1.5 'Motiva Sans', Arial, 'Microsoft YaHei', sans-serif;
   -webkit-app-region: no-drag; user-select: none;
 }
@@ -12,11 +12,11 @@ export const PANEL_STYLE = `
 .nemusic-now-playing .np-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
 .nemusic-now-playing .np-brand { display: flex; align-items: center; gap: 7px; color: #acafba; font-size: 12px; letter-spacing: 1px; }
 .nemusic-now-playing .np-brand svg { width: 18px; height: 18px; color: #ff4c66; }
-.nemusic-now-playing .np-icon { border: 0; padding: 5px; width: 30px; height: 30px; background: transparent; display: grid; place-items: center; border-radius: 4px; }
+.nemusic-now-playing .np-icon { border: 0; padding: 5px; width: 30px; height: 30px; background: transparent; display: grid; place-items: center; }
 .nemusic-now-playing .np-icon:hover { background: #ffffff12; }
 .nemusic-now-playing .np-icon svg { width: 18px; height: 18px; }
 .nemusic-now-playing .np-song { display: flex; gap: 16px; align-items: center; min-width: 0; }
-.nemusic-now-playing .np-cover { position: relative; flex: 0 0 88px; width: 88px; height: 88px; overflow: hidden; border-radius: 6px; background: linear-gradient(135deg, #4e3040, #29242f); display: grid; place-items: center; box-shadow: 0 4px 15px #0004; }
+.nemusic-now-playing .np-cover { position: relative; flex: 0 0 88px; width: 88px; height: 88px; overflow: hidden; background: linear-gradient(135deg, #4e3040, #29242f); display: grid; place-items: center; box-shadow: 0 4px 15px #0004; }
 .nemusic-now-playing .np-cover > span { width: 42px; height: 42px; color: #ef788a; }
 .nemusic-now-playing .np-cover svg { width: 100%; height: 100%; }
 .nemusic-now-playing .np-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -39,6 +39,14 @@ export const PANEL_STYLE = `
 .nemusic-now-playing .np-progress::-moz-range-thumb { width: 10px; height: 10px; border: 0; background: #fff; border-radius: 50%; }
 .nemusic-now-playing .np-progress:disabled { opacity: .4; cursor: default; }
 .nemusic-now-playing .np-times { display: flex; justify-content: space-between; color: #9396a3; font-size: 11px; font-variant-numeric: tabular-nums; margin: 0 0 12px; }
+.nemusic-now-playing .np-controls { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; }
+.nemusic-now-playing .np-controls .np-transport { grid-column: 2; }
+.nemusic-now-playing .np-volume-button { justify-self: end; }
+.nemusic-now-playing .np-volume-button[aria-expanded="true"] { color: #ff6979; }
+.nemusic-now-playing .np-volume { display: flex; align-items: center; gap: 10px; margin-top: 14px; color: #9396a3; font-size: 11px; }
+.nemusic-now-playing .np-volume > span { flex: 0 0 auto; }
+.nemusic-now-playing .np-volume .np-progress { flex: 1; min-width: 0; }
+.nemusic-now-playing .np-volume-value { width: 32px; text-align: right; font-variant-numeric: tabular-nums; }
 .nemusic-now-playing .np-transport { display: flex; justify-content: center; align-items: center; gap: 26px; }
 .nemusic-now-playing .np-transport > button { width: 36px; height: 36px; border: 0; background: transparent; display: grid; place-items: center; border-radius: 50%; }
 .nemusic-now-playing .np-transport > button:hover:not(:disabled) { background: #ffffff12; }

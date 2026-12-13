@@ -16,7 +16,7 @@
 
 | 软件       | 版本 |
 | :---       | :--- |
-| Millennium | v5.6.3 及以上                 |
+| Millennium | v5.7.0 及以上                 |
 | Steam      | 1794536281 (64位正式版)       |
 
 ## 操作系统
@@ -50,7 +50,7 @@
 | 提前预载下一首 | 支持       | 提前预载就不用等切歌时下载歌曲再播放了 |
 | 听歌识曲   | 仅 Linux       | 支持桌面音频、麦克风输入录制                          |
 | 歌词       | 仅 Linux       | 依赖 MPRIS 连接，做法见[#歌词](https://github.com/TATyKeFei/NEMusicOnSteam/wiki/%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D#%E6%AD%8C%E8%AF%8D)            |
-| 全局快捷键 | 仅 Linux       | 依赖 MPRIS 连接，做法见[#全局快捷键](https://github.com/TATyKeFei/NEMusicOnSteam/wiki/%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D#%E5%85%A8%E5%B1%80%E5%BF%AB%E6%8D%B7%E9%94%AE)       |
+| 全局快捷键 | 利用媒体键     | 依赖 MPRIS 连接，做法见[#全局快捷键](https://github.com/TATyKeFei/NEMusicOnSteam/wiki/%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D#%E5%85%A8%E5%B1%80%E5%BF%AB%E6%8D%B7%E9%94%AE)       |
 | 多播放后端支持 | 仅 Linux   | 可选 mpv、mpd 作为音频播放器引擎                      |
 | 歌曲过渡   | 仅 Linux       | 支持自动衔接、渐变过渡                 |
 | 响度均衡   | 仅 Linux       | 自动平衡两首歌之间音量，不用担心切歌后音量相差过大炸耳朵 |

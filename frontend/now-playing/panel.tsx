@@ -5,11 +5,13 @@ import { activeLyric, playbackTime } from "./lyrics.ts";
 import { NowPlayingSession, type NowPlayingSource, type NowPlayingState } from "./session.ts";
 import { PANEL_STYLE } from "./panel-style.ts";
 
-function Icon({ kind }: { kind: "previous" | "next" | "pause" | "play" | "close" }) {
+function Icon({ kind }: { kind: "previous" | "next" | "pause" | "play" | "close" | "volume" | "muted" }) {
   const paths = {
     previous: "M6 5h2v14H6zM18 5v14l-9-7z", next: "M16 5h2v14h-2zM6 5l9 7-9 7z",
     pause: "M6 5h4v14H6zM14 5h4v14h-4z", play: "M8 4v16l12-8z",
     close: "m6.4 5 5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4z",
+    volume: "M3 9v6h4l5 4V5L7 9H3zm11-1v8a5 5 0 0 0 0-8zm0-5v2a7 7 0 0 1 0 14v2a9 9 0 0 0 0-18z",
+    muted: "M3 9v6h4l5 4V5L7 9H3zm12.4-.4L18 11.2l2.6-2.6L22 10l-2.6 2.6L22 15.2l-1.4 1.4-2.6-2.6-2.6 2.6-1.4-1.4 2.6-2.6L14 10z",
   };
   return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={paths[kind]} /></svg>;
 }
@@ -19,6 +21,9 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
   const session = useRef<NowPlayingSession | null>(null);
   const [seek, setSeek] = useState<{ trackId: string; position: number } | null>(null);
   const seekValue = useRef<typeof seek>(null);
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+  const volumeValue = useRef<number | null>(null);
   const lyricBox = useRef<HTMLDivElement>(null);
   const activeLine = useRef<HTMLParagraphElement>(null);
   const lastScroll = useRef(0);
@@ -28,6 +33,8 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
   const currentLine = activeLyric(state.lyrics?.lines ?? [], position);
   const available = Boolean(track?.active && track.trackId);
   const playing = track?.playbackStatus === "Playing";
+  const volumeAvailable = available && typeof track?.volume === "number" && Number.isFinite(track.volume);
+  const volume = Math.round(Math.max(0, Math.min(1, volumeDraft ?? track?.volume ?? 0)) * 100);
   const artUrl = /^https?:\/\//.test(track?.artUrl || "") ? track!.artUrl : "";
   const [failedCover, setFailedCover] = useState("");
 
@@ -53,6 +60,13 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
     seekValue.current = null;
     void session.current?.command({ action: "setposition", value: Math.round(value.position * 1_000_000) }, value.trackId);
     setSeek(null);
+  };
+  const commitVolume = () => {
+    const value = volumeValue.current;
+    if (value === null) return;
+    volumeValue.current = null;
+    void session.current?.command({ action: "volume", value });
+    setVolumeDraft(null);
   };
   const lines = state.lyrics?.lines ?? [];
 
@@ -95,12 +109,24 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
         if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) commitSeek();
       }} onBlur={commitSeek} />
     <div className="np-times"><span>{playbackTime(position)}</span><span>{playbackTime(duration)}</span></div>
-    <div className="np-transport">
+    <div className="np-controls"><div className="np-transport">
       <button title="上一首" aria-label="上一首" disabled={!available || !track?.canGoPrevious || state.pending} onClick={() => { void session.current?.command({ action: "previous" }); }}><Icon kind="previous" /></button>
       <button className="np-play" title={playing ? "暂停" : "播放"} aria-label={playing ? "暂停" : "播放"} disabled={!available || state.pending}
         onClick={() => { void session.current?.command({ action: playing ? "pause" : "play" }); }}><Icon kind={playing ? "pause" : "play"} /></button>
       <button title="下一首" aria-label="下一首" disabled={!available || !track?.canGoNext || state.pending} onClick={() => { void session.current?.command({ action: "next" }); }}><Icon kind="next" /></button>
-    </div>
+    </div><button className="np-icon np-volume-button" title={volumeAvailable ? `音量 ${volume}%` : "音量暂不可用"}
+      aria-label="调节音量" aria-expanded={volumeOpen} aria-controls="np-volume-control" disabled={!volumeAvailable || state.pending}
+      onClick={() => setVolumeOpen(value => !value)}><Icon kind={volume === 0 ? "muted" : "volume"} /></button></div>
+    {volumeOpen && <div className="np-volume" id="np-volume-control">
+      <span>音量</span><input className="np-progress" type="range" min={0} max={100} step={1} value={volume}
+        aria-label="音量" aria-valuetext={`${volume}%`} disabled={!volumeAvailable || state.pending}
+        style={{ "--np-progress": `${volume}%` } as CSSProperties}
+        onChange={event => { volumeValue.current = Number(event.currentTarget.value) / 100; setVolumeDraft(volumeValue.current); }}
+        onPointerDown={event => event.currentTarget.setPointerCapture(event.pointerId)} onPointerUp={commitVolume}
+        onPointerCancel={() => { volumeValue.current = null; setVolumeDraft(null); }} onKeyUp={event => {
+          if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) commitVolume();
+        }} onBlur={commitVolume} /><span className="np-volume-value">{volume}%</span>
+    </div>}
     {state.error && <p className="np-error" role="status">{state.error}</p>}
     <footer className="np-footer"><span>音乐，随时在这里</span><button className="np-open" onClick={() => { onClose(); player.open(); }}>打开网易云 ↗</button></footer>
   </section>;
