@@ -151,6 +151,38 @@ class MixerTests(unittest.TestCase):
         self.assertEqual(mixer.view(5)["position"], 0)
         self.assertEqual(energy(audio[boundary * FRAME_BYTES:(boundary + BLOCK_FRAMES) * FRAME_BYTES]), 0)
 
+    def test_interrupted_audio_drains_without_handing_off_to_the_preload(self):
+        for failure in ("short", "error"):
+            with self.subTest(failure=failure):
+                mixer = self.mixer("none", duration=45 if failure == "short" else 5)
+                mixer.prepare({"url": self.second, "trackId": "2", "duration": 8, "fromTrackId": "1", "revision": 1})
+                wait_until(lambda: mixer.current.eof and mixer.following.buffered)
+                if failure == "error":
+                    mixer.current.error = "ffmpeg 音频管道中断"
+                for _ in range(100):
+                    mixer.rendered += len(mixer.render()) // FRAME_BYTES
+                self.assertEqual(mixer.rendered, 5 * SAMPLE_RATE)
+                self.assertEqual(len(mixer.render()), 0)
+                view = mixer.view(5)
+                self.assertEqual(view["payload"]["trackId"], "1")
+                self.assertEqual(view["payload"]["duration"], 45 if failure == "short" else 5)
+                self.assertEqual(view["handoffId"], "")
+                self.assertTrue(view["playbackError"])
+                mixer.close()
+
+    def test_end_check_accounts_for_seek_offset_and_small_duration_differences(self):
+        decoder = Decoder({"url": self.first, "position": 4, "duration": 7, "transitionMode": "none"}, self.environment)
+        self.addCleanup(decoder.close)
+        wait_until(lambda: decoder.eof)
+        self.assertEqual(decoder.error, "")
+        self.assertEqual(decoder.buffered, SAMPLE_RATE)
+
+    def test_alternate_recording_can_be_shorter_than_the_catalog_version(self):
+        decoder = Decoder({"url": self.first, "duration": 45, "transitionMode": "none", "source": "unblock"}, self.environment)
+        self.addCleanup(decoder.close)
+        wait_until(lambda: decoder.eof)
+        self.assertEqual(decoder.error, "")
+
     def test_crossfade_duration_accepts_one_and_twelve_seconds(self):
         make_audio(self.first, 14)
         make_audio(self.second, 28, 660)
@@ -239,6 +271,7 @@ class MixerTests(unittest.TestCase):
         self.assertGreater(energy(mixer.render()), 0.01)
         self.assertIsNone(mixer.following)
         self.assertIn("ffmpeg", mixer.error)
+        self.assertEqual(mixer.view(0)["playbackError"], "")
 
     def test_underrun_holds_gain_and_rate_change_preserves_fade_progress(self):
         mixer = self.mixer()

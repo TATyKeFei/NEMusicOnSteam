@@ -338,6 +338,77 @@ describe("single stream crossfade", () => {
     await flush();
   });
 
+  it("retries an interrupted PCM song once at its last position instead of advancing the queue", async () => {
+    const player = setup({ preloadNext: true, transitionMode: "none", resolver: true, web: { ...webPlaying, position: 58 } });
+    player.bridge.setEnabled(true);
+    await flush();
+    const interrupted = { ...webPlaying, pcm: true, position: 59, playbackStatus: "Stopped", playbackError: "音频提前中断" };
+    player.setMpv(interrupted);
+    player.tick();
+    await flush();
+    assert.deepEqual(player.loads.map(load => [load.trackId, load.position, load.autoplay]), [["t1", 58, true], ["t1", 59, true]]);
+    player.tick();
+    await flush();
+    player.setMpv(interrupted);
+    player.tick();
+    await flush();
+    assert.deepEqual(player.webCommands, []);
+    assert.equal(player.loads.length, 2);
+    assert.match(player.bridge.getStatus(), /音频提前中断/);
+    player.setMpv({ active: false, playbackStatus: "Stopped" });
+    player.setWeb({ ...webPlaying, position: 59 });
+    player.tick();
+    await flush();
+    assert.equal(player.loads.length, 2);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
+  it("cancels a pending PCM recovery when the user pauses", async () => {
+    const player = setup({ preloadNext: true, transitionMode: "none", resolver: true });
+    player.bridge.setEnabled(true);
+    await flush();
+    const gate = deferred();
+    player.holdEvaluation("download", gate.promise);
+    player.setMpv({ ...webPlaying, pcm: true, playbackStatus: "Stopped", playbackError: "连接中断" });
+    player.tick();
+    await flush();
+    assert.equal(player.evaluations.filter(item => item === "download").length, 2);
+    await player.bridge.command({ action: "pause" });
+    gate.resolve();
+    await flush();
+    assert.equal(player.loads.length, 1);
+    assert.deepEqual(player.webCommands, []);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
+  it("still advances normally when only the next decoder failed", async () => {
+    const player = setup({ preloadNext: true, transitionMode: "none", web: { ...webPlaying, position: 99 } });
+    player.bridge.setEnabled(true);
+    await flush();
+    player.setMpv({ ...webPlaying, pcm: true, position: 100, playbackStatus: "Stopped", error: "下一首无法解码" });
+    player.tick();
+    await flush();
+    assert.deepEqual(player.webCommands, ["next"]);
+    assert.equal(player.loads.length, 1);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
+  it("does not advance twice when a manual next coincides with PCM EOF", async () => {
+    const player = setup({ preloadNext: true, transitionMode: "none", web: { ...webPlaying, position: 99 } });
+    player.bridge.setEnabled(true);
+    await flush();
+    await player.bridge.command({ action: "next" });
+    player.setMpv({ ...webPlaying, pcm: true, position: 100, playbackStatus: "Stopped" });
+    player.tick();
+    await flush();
+    assert.deepEqual(player.webCommands, ["next"]);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
   it("preloads early enough for a 12-second fade at high playback speed", async () => {
     const player = setup({ crossfade: true, transitionMode: "crossfade", crossfadeSeconds: 12,
       web: { ...webPlaying, position: 45, rate: 4 } });

@@ -18,6 +18,7 @@ CHANNELS = 2
 FRAME_BYTES = CHANNELS * 4
 BLOCK_FRAMES = SAMPLE_RATE // 20
 BUFFER_BLOCKS = 160
+DURATION_TOLERANCE_SECONDS = 5
 PROFILES = {
     "conservative": (3.0, 1.0, 0.04, 4),
     "standard": (3.6, 2.0, 0.04, 4),
@@ -85,6 +86,7 @@ class Decoder:
         position = max(0.0, float(payload.get("position") or 0))
         arguments = [executable, "-nostdin", "-v", "error", "-rw_timeout", "15000000"]
         if str(payload["url"]).startswith(("http://", "https://")):
+            arguments += ["-reconnect", "1", "-reconnect_delay_max", "2"]
             arguments += ["-headers", "".join(f"{key}: {value}\r\n" for key, value in audio_headers(payload["url"]).items())]
         if position:
             arguments += ["-ss", str(position)]
@@ -110,6 +112,12 @@ class Decoder:
                     result = self.process.wait()
                     if result:
                         self.error = "ffmpeg 无法解码音频或网络连接中断"
+                    elif self.payload.get("transitionMode") == "none" and self.payload.get("source") != "unblock":
+                        with self.condition:
+                            decoded = (self.consumed + self.buffered) / SAMPLE_RATE
+                        end = float(self.payload.get("position") or 0) + decoded
+                        if float(self.payload.get("duration") or 0) - end > DURATION_TOLERANCE_SECONDS:
+                            self.error = "当前歌曲的音频提前中断"
                     return
                 data = data[:len(data) // FRAME_BYTES * FRAME_BYTES]
                 with self.condition:
@@ -200,6 +208,8 @@ class PcmMixer:
         self.fade_progress = None
         self.fade_seconds = 0
         self.error = ""
+        self.playback_error = ""
+        self.finished = False
         self.identifier = uuid.uuid4().hex
         self.events = [(0, self.current.payload, float(payload.get("position") or 0), "", "")]
         self.fifo = os.path.join(runtime_dir, "pcm-" + self.identifier)
@@ -239,7 +249,7 @@ class PcmMixer:
             return {"payload": dict(payload), "position": position + max(0, frame - start) / SAMPLE_RATE,
                     "handoffId": handoff, "handoffFrom": source,
                     "queuedTrackId": self.following.payload.get("trackId", "") if self.following else "",
-                    "error": self.error or self.current.error}
+                    "error": self.error, "playbackError": self.playback_error or self.current.error}
 
     def render(self):
         with self.lock:
@@ -250,8 +260,8 @@ class PcmMixer:
             if following and following.eof and not following.error:
                 following.payload["duration"] = (following.consumed + following.buffered) / SAMPLE_RATE
             data = current.take()
-            if data is None:
-                return None
+            if data is None or current.error:
+                return data
             if following and following.error:
                 self.error = following.error
                 following.close()
@@ -347,6 +357,7 @@ class PcmMixer:
                     self.closed.wait(0.01)
                     continue
                 if not data:
+                    self.finished = True
                     return
                 pending = memoryview(data)
                 while pending and not self.closed.is_set():
@@ -359,7 +370,7 @@ class PcmMixer:
                     self.rendered += len(data) // FRAME_BYTES
         except (OSError, RuntimeError, ValueError) as error:
             if not self.closed.is_set():
-                self.error = str(error)
+                self.playback_error = str(error)
         finally:
             if descriptor is not None:
                 os.close(descriptor)

@@ -163,6 +163,22 @@ class MpvPlaybackTests(unittest.TestCase):
     def test_zero_volume_is_preserved(self):
         self.assertEqual(self.service.snapshot()["volume"], 0.0)
 
+    def test_pcm_eof_waits_for_current_fifo_and_audio_output_to_finish(self):
+        self.service.mixer = Mock(fifo="new-pcm", identifier="new", finished=True)
+        self.service.mixer.view.return_value = {
+            "payload": {"trackId": "1", "duration": 100}, "position": 99.7, "handoffId": "",
+            "handoffFrom": "", "queuedTrackId": "", "error": "", "playbackError": "",
+        }
+        self.properties.update({"path": "old-pcm", "pause": True, "eof-reached": True})
+        self.assertNotEqual(self.service.snapshot()["playbackStatus"], "Stopped")
+        self.properties.update({"path": "new-pcm", "pause": False})
+        self.assertEqual(self.service.snapshot()["playbackStatus"], "Playing")
+        self.properties["pause"] = True
+        self.assertEqual(self.service.snapshot()["playbackStatus"], "Stopped")
+        self.assertEqual(self.service.snapshot()["playbackError"], "")
+        self.service.mixer.finished = False
+        self.assertTrue(self.service.snapshot()["playbackError"])
+
     def test_nonzero_volume_is_normalized(self):
         self.properties["volume"] = 25
         self.assertEqual(self.service.snapshot()["volume"], 0.25)

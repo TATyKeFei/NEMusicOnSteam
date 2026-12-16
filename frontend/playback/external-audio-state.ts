@@ -8,6 +8,7 @@ export type ExternalAudioPayload = Partial<TrackState> & {
   handoffId?: string;
   handoffFrom?: string;
   queuedTrackId?: string;
+  playbackError?: string;
   error?: string;
 };
 

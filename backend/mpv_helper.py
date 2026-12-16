@@ -94,6 +94,7 @@ class MpvProcess:
                     "--msg-level=all=warn",
                     "--pause=yes",
                     "--keep-open=yes",
+                    "--keep-open-pause=yes",
                     "--input-ipc-server=" + self.socket_path,
                 ],
                 stdin=subprocess.DEVNULL,
@@ -604,6 +605,7 @@ class MpvService(PlaybackHttpService):
                 "shuffle": False,
                 "rate": max(0.1, min(4.0, float(self.rate))),
             }
+        paused = bool(self.mpv.property("pause", False))
         duration = self.mpv.property("duration", 0) or 0
         position = self.mpv.property("time-pos", 0) or 0
         transition = {}
@@ -613,9 +615,10 @@ class MpvService(PlaybackHttpService):
             duration = view["payload"].get("duration") or 0
             position = view["position"]
             transition = {"pcm": True, "streamId": self.mixer.identifier,
-                          **{key: view[key] for key in ("handoffId", "handoffFrom", "queuedTrackId", "error")}}
-        paused = bool(self.mpv.property("pause", False))
-        ended = bool(self.mpv.property("eof-reached", False))
+                          **{key: view[key] for key in ("handoffId", "handoffFrom", "queuedTrackId", "error", "playbackError")}}
+        ended = (not self.mixer or (path == self.mixer.fifo and paused)) and bool(self.mpv.property("eof-reached", False))
+        if ended and self.mixer and not self.mixer.finished and not transition["playbackError"]:
+            transition["playbackError"] = "mpv 在当前歌曲输出完成前停止"
         volume = self.mpv.property("volume", 100)
         volume = 100 if volume is None else volume
         loop_file = self.mpv.property("loop-file", "no")
