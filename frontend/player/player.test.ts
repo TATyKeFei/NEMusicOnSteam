@@ -23,6 +23,7 @@ import { parseLyrics, songLyricsScript, type SongLyrics } from "../now-playing/l
 import { SNAPSHOT_SCRIPT } from "./player-access.ts";
 import { PlaybackCoordinator } from "./playback-coordinator.ts";
 import { settingsEffectsFor } from "./settings-effects.ts";
+import { PlayerWindowEvents } from "./window-events.ts";
 
 const source = stripTypeScriptTypes(
   readFileSync(new URL("./player.ts", import.meta.url), "utf8")
@@ -116,6 +117,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
   const ControllerClass = runInNewContext(`${source}; PlayerController`, {
     PlaybackCoordinator,
     settingsEffectsFor,
+    PlayerWindowEvents,
     PlayerChrome: class {
       mount(_doc: Document, handlers: ChromeHandlers) { chromeHandlers = handlers; }
       render(model: ChromeModel) {

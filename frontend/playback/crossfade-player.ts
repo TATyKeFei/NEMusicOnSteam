@@ -92,8 +92,9 @@ export function crossfadeClockScript(trackId: string, position: number, isPlayin
     ui.position = target;
     ui.trialStart = Number(current.freeTrialInfo?.start) || 0;
     if (ui.loading.getValue()) ui.loading.next(false);
+    const playId = String(current.playId || '');
     ui.progress.next({ current: target - ui.trialStart, cacheProgress: 1, force: true,
-      playId: current.playId || ui.trackId + '_nemusic-pcm' });
+      playId: playId.split('_')[0] === ui.trackId ? playId : ui.trackId + '_nemusic-pcm' });
     return true;
   })()`;
 }

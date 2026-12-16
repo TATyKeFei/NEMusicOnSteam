@@ -170,7 +170,10 @@ export const SNAPSHOT_SCRIPT = `(() => {
   const pageDuration = timeValues.at(-1) || 0;
   const duration = playing?.resourceDuration || progress?.max || pageDuration || mediaDuration;
   const mediaPosition = Number.isFinite(media?.currentTime) && (media?.readyState || 0) > 0 ? media.currentTime : null;
-  const position = mediaPosition !== null ? Math.max(0, Math.min(duration, mediaPosition)) : progress?.max ? Math.max(0, Math.min(duration, progress.value)) : pagePosition;
+  const observedPosition = mediaPosition !== null ? Math.max(0, Math.min(duration, mediaPosition)) : progress?.max ? Math.max(0, Math.min(duration, progress.value)) : pagePosition;
+  const preload = globalThis.__NEMusicOnSteamWebPreload;
+  const position = nativeId && preload?.store === playerStore && preload.positionFor
+    ? preload.positionFor(playing, observedPosition) : observedPosition;
   const mode = currentMode();
   const loopStatus = mode === MODE_SINGLE ? 'Track' : mode === MODE_CYCLE ? 'Playlist' : 'None';
   const shuffle = mode === MODE_RANDOM;

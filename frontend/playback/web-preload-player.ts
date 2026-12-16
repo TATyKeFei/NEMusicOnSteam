@@ -30,8 +30,43 @@ export function webPreloadScript(enabled: boolean): string {
       const network = moduleId == null ? null : loader(moduleId);
       if (typeof network?.default !== 'function') return false;
       api = { store: playerStore, active: true, revision: 0, cache: null, media: null, pending: '', retryAt: 0, status: '等待预载时机' };
+      const activeAudio = () => {
+        for (const howl of globalThis.Howler?._howls || []) {
+          for (const sound of howl?._sounds || []) {
+            const node = sound?._node;
+            if (node?.currentSrc && !node.paused && !node.ended && !sound._ended) return node;
+          }
+        }
+      };
+      const carried = (previous, position) => position > 1.5 && Math.abs(position - previous) <= 1.5;
+      api.positionFor = (current, position) => {
+        const clock = api.clock;
+        if (!clock) return position;
+        const id = String(current.resourceTrackId);
+        if (id === clock.from) {
+          clock.position = position;
+          clock.at = Date.now();
+        } else if (id === clock.to && Date.now() - clock.at < 5000 && !current.freeTrialInfo
+          && String(current.restoreResource?.trackId || '') !== id
+          && carried(Math.min(clock.position, current.resourceDuration || Infinity), position)) {
+          return 0;
+        } else {
+          api.clock = null;
+        }
+        return position;
+      };
+      api.checkStart = (current, candidate) => {
+        const clock = api.clock;
+        if (!clock || candidate.from !== clock.to || !candidate.eligible || current?.playingState !== 2
+          || !clock.source || String(current.playId || '').split('_')[0] !== clock.to) return;
+        const node = activeAudio();
+        if (!node || node.currentSrc === clock.source) return;
+        api.clock = null;
+        if (carried(clock.position, node.currentTime)) void playerControl.seek(0).catch(() => {});
+      };
       api.clear = () => {
         api.revision++;
+        if (api.clock && String(api.store.getState()?.playing?.resourceTrackId || '') !== api.clock.to) api.clock = null;
         api.controller?.abort();
         api.controller = null;
         api.pending = '';
@@ -85,6 +120,8 @@ export function webPreloadScript(enabled: boolean): string {
           media.preload = 'auto';
           media.muted = true;
           api.media = media;
+          api.clock = { from: candidate.from, to: String(song.id), position: snapshot.position,
+            at: Date.now(), source: activeAudio()?.currentSrc };
           api.status = '正在缓冲下一首：' + song.name;
           media.oncanplay = () => { if (api.media === media) api.status = '下一首已有可播放缓冲：' + song.name; };
           api.cache = { key: cacheKey,
@@ -107,7 +144,10 @@ export function webPreloadScript(enabled: boolean): string {
         if (api.store !== findPlayerStore()) { api.restore(); return false; }
         const state = playerStore.getState();
         const quality = state?.host?.isAnonymous ? state?.setting?.quantity?.listenAnon : state?.setting?.quantity?.listenReg;
-        api.preload(${CROSSFADE_QUEUE_SCRIPT}, ${SNAPSHOT_SCRIPT}, quality || 320);
+        const candidate = ${CROSSFADE_QUEUE_SCRIPT};
+        const snapshot = ${SNAPSHOT_SCRIPT};
+        api.checkStart(state.playing, candidate);
+        api.preload(candidate, snapshot, quality || 320);
         return true;
       };
       globalThis[key] = api;

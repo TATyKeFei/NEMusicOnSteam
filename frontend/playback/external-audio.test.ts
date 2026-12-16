@@ -4,6 +4,8 @@ import { stripTypeScriptTypes } from "node:module";
 import { describe, it } from "node:test";
 import { createContext, runInContext, runInNewContext } from "node:vm";
 import type { TrackState } from "../mpris/mpris.ts";
+import * as audioScripts from "./external-audio-player.ts";
+import { emptyExternalAudioState, normalizeExternalAudioState } from "./external-audio-state.ts";
 
 const source = stripTypeScriptTypes(
   readFileSync(new URL("./external-audio.ts", import.meta.url), "utf8")
@@ -151,9 +153,10 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
     return { ok: true, json: async () => ({}) };
   };
 
-  const api = runInNewContext(
-    `${source}; ({ Bridge: ExternalAudioBridge, scripts: { mute: EXTERNAL_MUTE_SCRIPT, sync: externalSyncScript, unmute: externalUnmuteScript, controls: EXTERNAL_CONTROL_INSTALL_SCRIPT } })`,
+  const Bridge = runInNewContext(
+    `${source}; ExternalAudioBridge`,
     {
+      audioScripts,
       navigator: { platform: "Linux" },
       window: {
         setInterval(callback: () => void) {
@@ -178,11 +181,13 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
         playbackListener = listener;
         return () => { playbackListener = null; };
       },
+      emptyExternalAudioState,
+      normalizeExternalAudioState,
       fetch,
     },
-  ) as { Bridge: new (options: unknown) => TestBridge; scripts: PageScripts };
+  ) as new (options: unknown) => TestBridge;
 
-  const bridge = new api.Bridge({
+  const bridge = new Bridge({
     name: options.mpd ? "MPD" : "mpv",
     localDownloads: () => ({ enabled: options.local === true, directory: "/music" }),
     ...(options.mpd ? { configuration: () => ({ host: "music.local", port: 6600, password: "", socket: "" }), supportsRate: false } : {}),
@@ -216,7 +221,7 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
 
   return {
     bridge,
-    scripts: api.scripts,
+    scripts,
     evaluations,
     loads,
     preparations,
@@ -254,21 +259,12 @@ type TestBridge = {
 };
 
 /** 网页里 Howler 的 html5 audio 是游离节点，DOM 里根本扫不到，所以桩要同时备着两条路。 */
-function pageScripts(): PageScripts {
-  const stub = {
-    navigator: { platform: "Linux" },
-    window: { setInterval: () => 1, clearInterval: () => {} },
-    console: { warn: () => {} },
-    ffi: () => async () => "http://localhost|token",
-    SNAPSHOT_SCRIPT: "snapshot",
-    downloadScript: () => "download",
-    tryEvaluateInPlayer: async () => true,
-    fetch: async () => ({ ok: true, json: async () => ({}) }),
-  };
-  return runInNewContext(`${source}; ({ mute: EXTERNAL_MUTE_SCRIPT, sync: externalSyncScript, unmute: externalUnmuteScript, controls: EXTERNAL_CONTROL_INSTALL_SCRIPT })`, stub) as PageScripts;
-}
-
-const scripts = pageScripts();
+const scripts: PageScripts = {
+  mute: audioScripts.EXTERNAL_MUTE_SCRIPT,
+  sync: audioScripts.externalSyncScript,
+  unmute: audioScripts.externalUnmuteScript,
+  controls: audioScripts.EXTERNAL_CONTROL_INSTALL_SCRIPT,
+};
 
 describe("single stream crossfade", () => {
   it("keeps no-transition playback on the normal path until preloading is enabled", async () => {
@@ -278,6 +274,66 @@ describe("single stream crossfade", () => {
     assert.equal(player.loads[0].crossfade, "off");
     assert.equal(player.loads[0].preloadNext, false);
     assert.equal(player.preparations.length, 0);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
+  for (const change of ["next", "previous", "playlist", "ended"] as const) {
+    it(`starts a different song at zero despite stale web progress after ${change}`, async () => {
+      const player = setup({ preloadNext: true, transitionMode: "none", resolver: true, web: { ...webPlaying, position: 80 } });
+      player.bridge.setEnabled(true);
+      await flush();
+      assert.equal(player.loads[0].position, 80);
+      if (change === "ended") {
+        player.setMpv({ ...webPlaying, position: 100, pcm: true, playbackStatus: "Stopped" });
+        player.tick();
+        await flush();
+        assert.deepEqual(player.webCommands, ["next"]);
+      } else if (change !== "playlist") {
+        await player.bridge.command({ action: change });
+      }
+      const song = { ...webPlaying, trackId: "2", position: change === "ended" ? 100 : 80 };
+      player.setWeb(song);
+      player.tick();
+      await flush();
+      assert.equal(player.loads[1].position, 0);
+      assert.equal(player.bridge.snapshot().position, 0);
+      assert.ok(player.evaluations.includes("clock:2:0:true"));
+      player.bridge.setEnabled(false);
+      await flush();
+    });
+  }
+
+  it("waits for the new track's clock before interpreting stale progress as a seek", async () => {
+    const player = setup({ preloadNext: true, transitionMode: "none", web: { ...webPlaying, position: 80 } });
+    player.bridge.setEnabled(true);
+    await flush();
+    const song = { ...webPlaying, trackId: "2" };
+    player.setMpv({ ...song, pcm: true, position: 0.3, handoffId: "handoff", handoffFrom: "t1" });
+    for (const position of [0, 98, 100, 0.3]) {
+      player.setWeb({ ...song, position });
+      player.tick();
+      await flush();
+    }
+    assert.equal(player.loads.length, 1);
+    assert.deepEqual(player.positionCommands, []);
+    assert.equal(player.bridge.snapshot().position, 0.3);
+    player.setWeb({ ...song, position: 20 });
+    player.tick();
+    await flush();
+    assert.deepEqual(player.positionCommands, [20_000_000]);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
+  it("preserves the position when reloading the same PCM track after a helper restart", async () => {
+    const player = setup({ preloadNext: true, transitionMode: "none", web: { ...webPlaying, position: 75 } });
+    player.bridge.setEnabled(true);
+    await flush();
+    player.setMpv({ active: false, playbackStatus: "Stopped", trackId: "" });
+    player.tick();
+    await flush();
+    assert.deepEqual(player.loads.map(load => load.position), [75, 75]);
     player.bridge.setEnabled(false);
     await flush();
   });

@@ -128,6 +128,18 @@ describe("crossfade page access", () => {
     assert.equal(fixture.progressEvents[1].playId, "1_session");
   });
 
+  it("resets the displayed clock when the new track id arrives before the new play id", async () => {
+    const fixture = page();
+    await runInNewContext(crossfadeClockScript("1", 80, true), fixture.context);
+    fixture.state.playing.resourceTrackId = 2;
+    await runInNewContext(crossfadeClockScript("2", 0, true), fixture.context);
+    assert.equal(fixture.display.position, 0);
+    fixture.state.playing.playId = "2_session";
+    await runInNewContext(crossfadeClockScript("2", 0.5, true), fixture.context);
+    assert.equal(fixture.display.position, 0.5);
+    assert.equal(fixture.progressEvents.at(-1)?.playId, "2_session");
+  });
+
   it("shows pause at the same position and resumes the icon independently of clock movement", async () => {
     const fixture = page();
     for (const isPlaying of [true, false, false, true]) {

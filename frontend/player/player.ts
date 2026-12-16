@@ -18,7 +18,7 @@ import { collectDiagnostics } from "../runtime/diagnostics.ts";
 import { CAPABILITIES_SCRIPT, type PlayerCapabilities } from "./capabilities.ts";
 import { GameProfileSession } from "../playback/game-profile.ts";
 import { commandScript, type Command } from "../mpris/mpris-player.ts";
-import { EXTERNAL_MUTE_SCRIPT } from "../playback/external-audio.ts";
+import { EXTERNAL_MUTE_SCRIPT } from "../playback/external-audio-player.ts";
 import { parseLyrics, songLyricsScript, type SongLyrics } from "../now-playing/lyrics.ts";
 import { releasePlayerSession, preparePlayerTarget } from "./player-target.ts";
 import { evaluateInPlayer, tryEvaluateInPlayer, PLAYER_TARGET_MISSING } from "./player-target.ts";
@@ -30,6 +30,7 @@ import { FullscreenButtonBridge } from "../fullscreen/fullscreen.ts";
 import { ViewBridges } from "./view-bridges.ts";
 import { PlaybackCoordinator } from "./playback-coordinator.ts";
 import { settingsEffectsFor } from "./settings-effects.ts";
+import { PlayerWindowEvents } from "./window-events.ts";
 import { QualityBridge, type QualitySnapshot } from "../quality/quality.ts";
 import { TogetherBridge, type TogetherSnapshot } from "../together/together.ts";
 import { UnblockBridge } from "../unblock/unblock.ts";
@@ -237,8 +238,6 @@ export class PlayerController {
   private viewVisible = false;
   private lastThrottleAt = 0;
   private timer = 0;
-  private resizeTarget: Window | null = null;
-  private visibilityTarget: Document | null = null;
   private viewPopup: SteamPopup | null = null;
   private viewDocument: Document | null = null;
   private viewNeedsReattach = false;
@@ -288,7 +287,7 @@ export class PlayerController {
     if (this.desktopFullscreen || this.windowFullscreen) this.setFullscreen(false);
     window.clearInterval(this.timer);
     this.timer = 0;
-    this.unbindWindow();
+    this.windowEvents.unbind();
     this.stopExternalPlayback(false);
     this.destroyView();
     void this.mpris.stop();
@@ -617,28 +616,7 @@ export class PlayerController {
       },
       onClose: () => this.close(),
     }, this.libraryClasses, this.selectedNavClass);
-    this.bindWindowEvents(win);
-  }
-
-  private bindWindowEvents(win: SteamWindow): void {
-    if (this.resizeTarget !== win) {
-      this.unbindWindow();
-      this.resizeTarget = win;
-      win.addEventListener("resize", this.onResize);
-    }
-    const doc = win.document;
-    if (this.visibilityTarget !== doc) {
-      this.visibilityTarget?.removeEventListener("visibilitychange", this.onVisibilityChange);
-      this.visibilityTarget = doc;
-      doc.addEventListener("visibilitychange", this.onVisibilityChange);
-    }
-  }
-
-  private unbindWindow(): void {
-    this.resizeTarget?.removeEventListener("resize", this.onResize);
-    this.resizeTarget = null;
-    this.visibilityTarget?.removeEventListener("visibilitychange", this.onVisibilityChange);
-    this.visibilityTarget = null;
+    this.windowEvents.bind(win);
   }
 
   private onResize = (): void => {
@@ -647,12 +625,14 @@ export class PlayerController {
   };
 
   private onVisibilityChange = (): void => {
-    if (this.visibilityTarget?.hidden === true) {
+    if (this.windowEvents.hidden) {
       this.viewNeedsReattach = true;
       return;
     }
     this.reattachView();
   };
+
+  private readonly windowEvents = new PlayerWindowEvents(this.onResize, this.onVisibilityChange);
 
   /** 真正能让 Steam 重建画面的是一次隐藏/显示循环，再调一次 SetVisible(true) 没用。 */
   private reattachView(): void {

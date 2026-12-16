@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createContext, runInContext } from "node:vm";
+import { SNAPSHOT_SCRIPT } from "../player/player-access.ts";
 import { WEB_PRELOAD_CLEAR_SCRIPT, webPreloadScript } from "./web-preload-player.ts";
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const path = "/api/song/enhance/player/url/v1";
 const nextRequest = { ids: "[2]", level: "exhigh", encodeType: "mp3" };
 
-function page() {
+function page(onSeek?: (position: number) => void) {
   const state = {
     playing: { playingVolume: 1, resourceTrackId: 1, resourceDuration: 100, playingMode: "playOrder", playingState: 2 },
     playingList: { curPlayingList: [
@@ -18,7 +19,10 @@ function page() {
     setting: { quantity: { listenReg: 320, listenAnon: 128 } },
     "async:listenTogether": { status: "", roomInfo: { roomId: "" } },
   };
-  const store = { getState: () => state, dispatch: () => { throw new Error("preload must not change playback"); } };
+  const store = { getState: () => state, dispatch: (action: { type: string; payload: { duration: number } }) => {
+    if (onSeek && action.type === "playing/setPlayingPosition") return onSeek(action.payload.duration);
+    throw new Error("preload must not change playback");
+  } };
   const current = { currentTime: 80, duration: 100, readyState: 4, paused: false, ended: false };
   const media: Media[] = [];
   class Media {
@@ -103,6 +107,83 @@ describe("web next-track preloading", () => {
     fixture.advance(301000);
     await fixture.request();
     assert.equal(fixture.calls.length, 5);
+  });
+
+  it("does not report or preload from the previous song's clock while the page switches tracks", async () => {
+    const fixture = page();
+    fixture.state.playingList.curPlayingList.push({ resourceId: 3, track: { id: 3, name: "third", dt: 100000 } });
+    fixture.tick();
+    await flush();
+    fixture.state.playing.resourceTrackId = 2;
+    fixture.state.playing.resourceDuration = 120;
+    const read = () => runInContext(SNAPSHOT_SCRIPT, fixture.context);
+    assert.equal(read().position, 0);
+    fixture.tick();
+    await flush();
+    assert.equal(fixture.calls.length, 1);
+    assert.equal(fixture.media[0].src, "");
+    assert.equal(fixture.current.currentTime, 80);
+    fixture.current.currentTime = 0.5;
+    assert.equal(read().position, 0.5);
+    fixture.current.currentTime = 80;
+    fixture.tick();
+    await flush();
+    assert.equal(fixture.calls[1].data.ids, "[3]");
+  });
+
+  it("corrects a carried position only once when the new Howler audio actually starts there", async () => {
+    const seeks: number[] = [];
+    const fixture = page(position => seeks.push(position));
+    const node = { currentSrc: "first.mp3", currentTime: 80, paused: false, ended: false };
+    fixture.context.Howler = { _howls: [{ _sounds: [{ _node: node }] }] };
+    fixture.tick();
+    await flush();
+    Object.assign(fixture.state.playing, { resourceTrackId: 2, playId: "2_session", resourceDuration: 120 });
+    fixture.tick();
+    assert.deepEqual(seeks, []);
+    node.currentSrc = "second.mp3";
+    node.currentTime = 80.5;
+    fixture.tick();
+    fixture.tick();
+    assert.deepEqual(seeks, [0]);
+  });
+
+  it("rejects stale progress clamped to the shorter song's duration, but not a later seek", async () => {
+    const fixture = page();
+    fixture.tick();
+    await flush();
+    fixture.state.playing.resourceTrackId = 2;
+    fixture.state.playing.resourceDuration = 60;
+    fixture.current.currentTime = 60;
+    const read = () => runInContext(SNAPSHOT_SCRIPT, fixture.context);
+    assert.equal(read().position, 0);
+    fixture.current.currentTime = 0;
+    assert.equal(read().position, 0);
+    fixture.current.currentTime = 60;
+    assert.equal(read().position, 60);
+  });
+
+  it("leaves normal starts, explicit restores, paused playback and unrelated seeks alone", async () => {
+    for (const change of ["normal", "restore", "paused", "seek", "trial", "stale-id", "cancelled"]) {
+      const seeks: number[] = [];
+      const fixture = page(position => seeks.push(position));
+      const node = { currentSrc: "first.mp3", currentTime: 80, paused: false, ended: false };
+      fixture.context.Howler = { _howls: [{ _sounds: [{ _node: node }] }] };
+      fixture.tick();
+      await flush();
+      if (change === "cancelled") {
+        node.currentTime = fixture.current.currentTime = 25;
+        fixture.tick();
+      }
+      Object.assign(fixture.state.playing, { resourceTrackId: 2, playId: change === "stale-id" ? "1_session" : "2_session",
+        restoreResource: change === "restore" ? { trackId: "2", current: 80 } : null,
+        freeTrialInfo: change === "trial" ? { start: 30 } : null });
+      node.currentSrc = "second.mp3";
+      node.currentTime = change === "normal" ? 0.2 : change === "seek" ? 54 : fixture.current.currentTime;
+      node.paused = change === "paused";
+      fixture.tick();
+      assert.deepEqual(seeks, [], change);
+    }
   });
 
   it("cancels buffering on queue changes, seeking away, or disabling", async () => {
