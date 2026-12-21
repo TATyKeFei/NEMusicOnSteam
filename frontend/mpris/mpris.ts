@@ -68,11 +68,14 @@ const EMPTY_STATE: TrackState = {
 };
 
 export type ExternalPlayback = {
+  subscribe?(listener: () => void): () => void;
+  requestRefresh?(): void;
   snapshot(): TrackState;
   command(command: Command): Promise<boolean>;
 };
 
 export class MprisBridge {
+  private unsubscribeExternal: (() => void) | null = null;
   private timer = 0;
   private busy = false;
   private enabled = false;
@@ -113,6 +116,7 @@ export class MprisBridge {
       return;
     }
     this.timer = window.setInterval((): void => void this.tick(), 500);
+    this.watchExternal();
     this.unsubscribePlayback = listenPlaybackState(() => {
       if (this.enabled && !this.external) this.refresh();
     });
@@ -128,6 +132,8 @@ export class MprisBridge {
     this.commandRequest = null;
     this.unsubscribePlayback?.();
     this.unsubscribePlayback = null;
+    this.unsubscribeExternal?.();
+    this.unsubscribeExternal = null;
     this.refreshRequested = false;
     this.freshSnapshot = false;
     const connection = this.connection;
@@ -149,6 +155,11 @@ export class MprisBridge {
     this.enabled = enabled;
   }
 
+  private watchExternal(): void {
+    this.unsubscribeExternal?.();
+    this.unsubscribeExternal = this.external?.subscribe?.(() => this.refresh()) ?? null;
+  }
+
   setExternalPlayback(external: ExternalPlayback | null): void {
     this.external = external;
     this.lastSentState = null;
@@ -156,6 +167,10 @@ export class MprisBridge {
     this.lastLyricsTrackId = "";
     this.settledLyricsTrackId = "";
     this.fetchedLyrics = null;
+    if (this.timer) {
+      this.watchExternal();
+      this.refresh(true);
+    }
   }
 
   getStatus(): string {
@@ -288,7 +303,10 @@ export class MprisBridge {
             }
           }
         }
-        if (commands.length) this.refresh(true);
+        if (commands.length) {
+          this.external?.requestRefresh?.();
+          this.refresh(true);
+        }
       }
     } catch (error) {
       if (!controller.signal.aborted) console.warn("[NEMusic] MPRIS commands", error);

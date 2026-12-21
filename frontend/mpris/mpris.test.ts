@@ -156,6 +156,33 @@ describe("网页切歌通知", () => {
 });
 
 describe("MPRIS command delivery", () => {
+  it("requests external state after controls and publishes the reply without a timer", async () => {
+    const player = setup();
+    await flush();
+    let refreshes = 0;
+    let publish: (() => void) | undefined;
+    let playbackStatus = "Playing";
+    player.bridge.setExternalPlayback({
+      snapshot: () => ({ ...player.bridge.snapshot(), playbackStatus }),
+      command: async () => true,
+      requestRefresh: () => { refreshes++; },
+      subscribe: (listener: () => void) => {
+        publish = listener;
+        return () => { publish = undefined; };
+      },
+    });
+    await flush();
+    player.polls[0].deliver([{ action: "playpause" }]);
+    await flush();
+    assert.equal(refreshes, 1);
+    playbackStatus = "Paused";
+    publish?.();
+    await flush();
+    assert.equal(player.statePayloads.at(-1)?.playbackStatus, "Paused");
+    await player.bridge.stop();
+    assert.equal(publish, undefined);
+  });
+
   it("executes incoming commands and publishes state without waiting for a timer", async () => {
     const player = setup();
     await flush();

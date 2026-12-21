@@ -252,6 +252,8 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
 }
 
 type TestBridge = {
+  subscribe(listener: () => void): () => void;
+  requestRefresh(): void;
   setEnabled(enabled: boolean, restoreWeb?: boolean): void;
   command(command: { action: string; value?: number }): Promise<boolean>;
   snapshot(): TrackState;
@@ -267,6 +269,25 @@ const scripts: PageScripts = {
 };
 
 describe("single stream crossfade", () => {
+  it("publishes backend changes and loads pushed tracks without a timer", async () => {
+    const player = setup();
+    player.bridge.setEnabled(true);
+    await flush();
+    const statuses: string[] = [];
+    const unsubscribe = player.bridge.subscribe(() => statuses.push(player.bridge.snapshot().playbackStatus));
+    player.setMpv({ ...webPlaying, playbackStatus: "Paused" });
+    player.bridge.requestRefresh();
+    await flush();
+    assert.deepEqual(statuses, ["Paused"]);
+    unsubscribe();
+    player.pushWeb({ ...webPlaying, trackId: "t2" });
+    await flush();
+    assert.equal(player.loads.at(-1)?.trackId, "t2");
+    assert.deepEqual(statuses, ["Paused"]);
+    player.bridge.setEnabled(false);
+    await flush();
+  });
+
   it("keeps no-transition playback on the normal path until preloading is enabled", async () => {
     const player = setup({ transitionMode: "none", web: { ...webPlaying, position: 80 } });
     player.bridge.setEnabled(true);
@@ -900,6 +921,27 @@ describe("external audio bridge tick", () => {
     assert.match(player.lastSync(), /if \(false\)/);
     assert.match(player.lastSync(), /else if \(true\)/);
     player.bridge.setEnabled(false);
+  });
+
+  it("honors stop while waiting for the final web mute before loading", async () => {
+    const player = setup({ resolver: true });
+    const download = deferred();
+    const mute = deferred();
+    player.holdEvaluation("download", download.promise);
+    player.bridge.setEnabled(true);
+    await flush();
+    player.holdEvaluation(player.scripts.mute, mute.promise);
+    download.resolve();
+    await flush();
+    assert.equal(player.evaluations.at(-1), player.scripts.mute);
+    await player.bridge.command({ action: "stop" });
+    mute.resolve();
+    await flush();
+    player.tick();
+    await flush();
+    assert.equal(player.loads.length, 0);
+    player.bridge.setEnabled(false);
+    await flush();
   });
 
   it("respects pause and stop commands issued during a slow audio match", async () => {

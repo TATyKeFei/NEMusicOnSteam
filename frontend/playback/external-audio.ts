@@ -70,6 +70,8 @@ const WEB_AUTHORED_COMMANDS = ["volume", "seek", "setposition", "rate", "shuffle
 export class ExternalAudioBridge implements ExternalPlayback {
   private timer = 0;
   private busy = false;
+  private refreshPending = false;
+  private readonly listeners = new Set<() => void>();
   private enabled = false;
   private generation = 0;
   private requests: AbortController | null = null;
@@ -127,6 +129,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
     if (!enabled) {
       this.unsubscribePlayback?.();
       this.unsubscribePlayback = null;
+      this.refreshPending = false;
       this.webVolume = null;
       this.volumeRevision++;
       this.pendingVolume = null;
@@ -165,6 +168,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
       this.requests = new AbortController();
       this.timer = window.setInterval((): void => void this.tick(), 500);
       this.unsubscribePlayback = listenPlaybackState(state => {
+        if (state.trackId && state.trackId !== this.lastWebTrackId && this.isCurrent(generation)) this.requestRefresh();
         if (!this.isCurrent(generation) || !this.updateWebVolume(state.volume)) return;
         if (!this.endpoint || !this.token || !this.state.active || this.state.volume === null) return;
         void this.syncVolume(generation).catch(error => {
@@ -382,12 +386,25 @@ export class ExternalAudioBridge implements ExternalPlayback {
     });
   }
 
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  requestRefresh(): void {
+    if (!this.timer) return;
+    this.refreshPending = true;
+    void this.tick();
+  }
+
   private async tick(): Promise<void> {
     if (this.busy || !this.timer) return;
+    const fresh = this.refreshPending;
+    this.refreshPending = false;
     const generation = this.generation;
     this.busy = true;
     try {
-      if (this.pendingAutoplay > 0) this.pendingAutoplay--;
+      if (!fresh && this.pendingAutoplay > 0) this.pendingAutoplay--;
       if (!(await this.connect(generation)) || !this.isCurrent(generation)) return;
       const actions = (await tryEvaluateInPlayer(audioScripts.EXTERNAL_CONTROL_POLL_SCRIPT)) as unknown;
       if (!this.isCurrent(generation)) return;
@@ -413,7 +430,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
       const transportEpoch = this.transportEpoch;
       const volumeRevision = this.volumeRevision;
       const awaitingClock = this.webClockTarget !== null && this.webClockPosition === null;
-      const web = (await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { awaitPromise: true, fresh: awaitingClock })) as TrackState | null;
+      const web = (await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { awaitPromise: true, fresh: fresh || awaitingClock })) as TrackState | null;
       if (!this.isCurrent(generation)) return;
       if (volumeRevision === this.volumeRevision) this.updateWebVolume(web?.volume);
       let earlyPayload: ExternalAudioPayload | null = null;
@@ -509,6 +526,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
       if (next.active && next.volume != null && this.webVolume != null) next.volume = this.webVolume;
       this.state = next;
       this.previousStatus = next.playbackStatus;
+      for (const listener of this.listeners) listener();
       if (payload.pcm && next.playbackStatus !== "Stopped" && !this.handoff && !this.stopRequested) {
         await this.updatePreload(next, generation, payload.streamId || "");
         if (!this.isCurrent(generation)) return;
@@ -552,7 +570,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
       this.token = null;
     } finally {
       this.busy = false;
-      if (generation !== this.generation && this.timer) void this.tick();
+      if ((generation !== this.generation || this.refreshPending) && this.timer) void this.tick();
     }
   }
 
@@ -612,12 +630,12 @@ export class ExternalAudioBridge implements ExternalPlayback {
       const current = await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { awaitPromise: true, fresh: true }) as TrackState | null;
       if (!this.isCurrent(generation) || current?.trackId !== web.trackId) return;
     }
+    await tryEvaluateInPlayer(audioScripts.EXTERNAL_MUTE_SCRIPT);
+    if (!this.isCurrent(generation)) return;
     if (transportEpoch !== this.transportEpoch && this.stopRequested) {
       this.lastWebTrackId = web.trackId;
       return;
     }
-    await tryEvaluateInPlayer(audioScripts.EXTERNAL_MUTE_SCRIPT);
-    if (!this.isCurrent(generation)) return;
     if (resumePosition !== undefined && transportEpoch !== this.transportEpoch) return;
     this.alternateTrack = track.source === "unblock";
     const switchingTrack = this.lastWebTrackId !== "" && this.lastWebTrackId !== web.trackId;
