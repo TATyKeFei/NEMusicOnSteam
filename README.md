@@ -58,6 +58,7 @@
 | 定时停止播放 | 支持         | 倒计时或播完当前歌曲后停止，可设置停止前淡出并恢复原音量 |
 | 恢复上次播放 | 支持         | 保存歌曲、队列和进度；默认恢复为暂停，可另行启用自动开播 |
 | 界面Ui缩放 | 支持           | 网易云很多样式都是根据固定像素而不是分辨率百分比，导致ui在高分辨率大尺寸的显示器显得很小。缩放可以解决这些问题  |
+| 字体设置   | 支持           | 可分别选择和预览界面、歌词字体，内嵌播放器与顶部歌曲面板同步生效 |
 | 全屏与窗口铺满 | 支持       | 点击搜索框右侧全屏按钮进入桌面全屏；按住 Shift 点击只铺满当前 Steam 窗口，不改变窗口大小。再次点击或按 Esc 退出 |
 | UnblockNeteaseMusic | 支持  | 支持下载播放灰色无声源歌曲，在官方无地址或仅有试听时尝试其他音源 |
 | Steam叠加页面 | 支持中      | 仅支持X11的游戏/软件，因为sbSteam还不支持Wayland，使用Wayland的游戏打开叠加面板画面会卡死 |
@@ -113,20 +114,6 @@
 # 安装教程
 
 详细介绍可看 [Wiki](https://github.com/TATyKeFei/NEMusicOnSteam/wiki/%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B)
-
-## Linux 依赖
-
-MPRIS、mpv、识曲和歌曲过渡等辅助进程需要宿主机安装 Python 3、PyGObject、mpv 和 ffmpeg；启用解灰还需要 Node.js 22 及以上版本。Millennium 3.6.3 起 Steam 使用 SteamRT3 容器，插件会自动从 `/run/host/usr/bin` 调用宿主机程序并加载宿主动态库，不需要在 Steam Runtime 内重复安装
-
-```bash
-# Arch / EndeavourOS / Manjaro
-sudo pacman -S python python-gobject mpv ffmpeg nodejs
-
-# Debian / Ubuntu / Linux Mint
-sudo apt install python3 python3-gi mpv ffmpeg nodejs
-```
-
-其他发行版请使用对应包名；设置页的“诊断与工具”会按发行版提示缺失依赖。
 
 # 构建
 

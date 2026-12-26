@@ -1,8 +1,10 @@
+export const PANEL_FONT = "'Motiva Sans', Arial, 'Microsoft YaHei', sans-serif";
+
 export const PANEL_STYLE = `
 .nemusic-now-playing {
   box-sizing: border-box; width: 368px; padding: 18px;
   background: #20232b; color: #f1f2f5; border: 0; border-radius: 0;
-  box-shadow: 0 12px 40px #0009; font: 13px/1.5 'Motiva Sans', Arial, 'Microsoft YaHei', sans-serif;
+  box-shadow: 0 12px 40px #0009; font: 13px/1.5 ${PANEL_FONT};
   -webkit-app-region: no-drag; user-select: none;
 }
 .nemusic-now-playing * { box-sizing: border-box; }

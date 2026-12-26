@@ -224,6 +224,30 @@ container.unload()
 assert(#container.removed == 2)
 print("PASS SteamRT3 helpers use host tools and host library paths")
 
+local fonts = fixture(true, { directories = { ["/run/host/usr"] = true, ["/run/host/usr/bin"] = true } })
+local closed = 0
+fonts.backend.io = { popen = function(command, mode)
+    assert(mode == "r" and command:find("PATH=/run/host/usr/bin", 1, true))
+    assert(command:find([[fc-list -f '%{family[0]}\n']], 1, true))
+    return {
+        read = function(_, limit)
+            assert(limit == 256 * 1024)
+            return "思源黑体\nNoto Serif CJK SC\npartial"
+        end,
+        close = function() closed = closed + 1 end,
+    }
+end }
+assert(fonts.backend.list_fonts() == "思源黑体\nNoto Serif CJK SC\n")
+fonts.backend.io.popen = function()
+    return { read = function() error("unavailable") end, close = function() closed = closed + 1 end }
+end
+assert(fonts.backend.list_fonts() == "" and closed == 2)
+fonts.backend.io.popen = function() return nil end
+assert(fonts.backend.list_fonts() == "")
+fonts.backend.io = {}
+assert(fonts.backend.list_fonts() == "" and #fonts.launches == 0)
+print("PASS font listing uses host fontconfig and falls back safely when unavailable")
+
 local host_launcher = fixture(true, {
     environment = {
         HOME = "/home/test user",

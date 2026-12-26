@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import type { PlayerController } from "../player/player.ts";
+import { fontStack } from "../settings/fonts.ts";
 import { SETTINGS_ICON } from "../widget/settings-icon.ts";
 import { activeLyric, playbackTime } from "./lyrics.ts";
-import { NowPlayingSession, type NowPlayingSource, type NowPlayingState } from "./session.ts";
-import { PANEL_STYLE } from "./panel-style.ts";
+import { NowPlayingSession, type NowPlayingState } from "./session.ts";
+import { PANEL_FONT, PANEL_STYLE } from "./panel-style.ts";
 
 function Icon({ kind }: { kind: "previous" | "next" | "pause" | "play" | "close" | "volume" | "muted" }) {
   const paths = {
@@ -16,7 +18,8 @@ function Icon({ kind }: { kind: "previous" | "next" | "pause" | "play" | "close"
   return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={paths[kind]} /></svg>;
 }
 
-export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPlayingSource; onClose: () => void; onDismiss: () => void }) {
+export function NowPlayingPanel({ player, onClose, onDismiss }: { player: PlayerController; onClose: () => void; onDismiss: () => void }) {
+  const [{ uiFont, lyricsFont }, setFonts] = useState(() => player.snapshot().settings);
   const [state, setState] = useState<NowPlayingState>({ track: null, lyrics: null, lyricsLoading: false, error: "", lyricsError: "", pending: false });
   const session = useRef<NowPlayingSession | null>(null);
   const [seek, setSeek] = useState<{ trackId: string; position: number } | null>(null);
@@ -38,6 +41,10 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
   const artUrl = /^https?:\/\//.test(track?.artUrl || "") ? track!.artUrl : "";
   const [failedCover, setFailedCover] = useState("");
 
+  useEffect(() => player.subscribe(({ settings }) => {
+    setFonts(previous => previous.uiFont === settings.uiFont && previous.lyricsFont === settings.lyricsFont ? previous : settings);
+  }), [player]);
+
   useEffect(() => {
     const current = new NowPlayingSession(player, setState);
     session.current = current;
@@ -52,7 +59,7 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
     if (Date.now() - lastScroll.current < 4000) return;
     const box = lyricBox.current, line = activeLine.current;
     if (box && line) box.scrollTo({ top: line.offsetTop - box.clientHeight / 2 + line.clientHeight / 2, behavior: "smooth" });
-  }, [currentLine, state.lyrics]);
+  }, [currentLine, state.lyrics, lyricsFont]);
 
   const commitSeek = () => {
     const value = seekValue.current;
@@ -70,7 +77,8 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
   };
   const lines = state.lyrics?.lines ?? [];
 
-  return <section className="nemusic-now-playing" role="dialog" aria-label="歌曲面板" onKeyDown={event => {
+  return <section className="nemusic-now-playing" style={{ fontFamily: fontStack(uiFont, PANEL_FONT) }}
+    role="dialog" aria-label="歌曲面板" onKeyDown={event => {
     if (event.key === "Escape") { event.stopPropagation(); onClose(); }
   }}>
     <style>{PANEL_STYLE}</style>
@@ -90,7 +98,8 @@ export function NowPlayingPanel({ player, onClose, onDismiss }: { player: NowPla
         {available && <div className="np-status">{playing ? "正在播放" : "已暂停"}</div>}
       </div>
     </div>
-    <div className="np-lyrics" ref={lyricBox} tabIndex={0} aria-label="歌词" onWheel={() => { lastScroll.current = Date.now(); }} onTouchMove={() => { lastScroll.current = Date.now(); }}>
+    <div className="np-lyrics" style={{ fontFamily: fontStack(lyricsFont, PANEL_FONT) }}
+      ref={lyricBox} tabIndex={0} aria-label="歌词" onWheel={() => { lastScroll.current = Date.now(); }} onTouchMove={() => { lastScroll.current = Date.now(); }}>
       {lines.length ? lines.map((line, index) => <p key={`${line.at}:${index}`} className="np-line" data-active={index === currentLine}
         ref={index === currentLine ? activeLine : undefined}>
         {line.text}{line.translation && line.translation !== line.text && <small>{line.translation}</small>}

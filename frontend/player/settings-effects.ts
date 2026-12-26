@@ -1,7 +1,7 @@
 import type { PlayerSettings } from "../settings/settings.ts";
 
 type SettingsEffect = "resetUnblock" | "installUnblockPageHook" | "applyPlaybackBackend"
-  | "reconnectMpd" | "reconnectMpv" | "clearSession" | "refreshWebPreload" | "applyUiScale";
+  | "reconnectMpd" | "reconnectMpv" | "clearSession" | "refreshWebPreload" | "applyAppearance";
 
 export function settingsEffectsFor(patch: Partial<PlayerSettings>): SettingsEffect[] {
   const effects: SettingsEffect[] = [];
@@ -15,6 +15,6 @@ export function settingsEffectsFor(patch: Partial<PlayerSettings>): SettingsEffe
   }
   if (patch.restoreSession === false) effects.push("clearSession");
   if (patch.preloadNext != null || patch.playbackBackend != null || unblockChanged) effects.push("refreshWebPreload");
-  if (patch.uiScale != null) effects.push("applyUiScale");
+  if (patch.uiScale != null || patch.uiFont != null || patch.lyricsFont != null) effects.push("applyAppearance");
   return effects;
 }

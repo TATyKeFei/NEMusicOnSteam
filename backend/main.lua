@@ -328,6 +328,21 @@ end
 
 ---@ffi
 ---@return string
+function list_fonts()
+    if unloading or not io or type(io.popen) ~= "function" then return "" end
+    -- 只读取字体族名，不传入用户输入，也不返回字体文件路径。
+    local prefix = host_command_prefix() or "env -u LD_LIBRARY_PATH -u LD_PRELOAD "
+    local ok, pipe = pcall(io.popen, prefix .. [[fc-list -f '%{family[0]}\n' 2>/dev/null]], "r")
+    if not ok or not pipe then return "" end
+    local read_ok, result = pcall(pipe.read, pipe, 256 * 1024)
+    pcall(pipe.close, pipe)
+    if not read_ok or type(result) ~= "string" then return "" end
+    -- 限制跨进程传输的大小，丢弃截断的最后一行。
+    return result:match("^(.*\n)") or ""
+end
+
+---@ffi
+---@return string
 function diagnostics()
     -- 只返回固定依赖的可用性；不返回环境变量、目录、登录态或辅助进程令牌。
     local script = [[python_bin=${NEMUSIC_PYTHON:-python3}

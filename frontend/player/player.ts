@@ -25,7 +25,7 @@ import { releasePlayerSession, preparePlayerTarget } from "./player-target.ts";
 import { evaluateInPlayer, tryEvaluateInPlayer, PLAYER_TARGET_MISSING } from "./player-target.ts";
 import { retirePlayerTargets } from "./player-recovery.ts";
 import { PLAYER_READY_SCRIPT, playerRecoveryScript, PLAYER_RECOVERY_CHECKPOINT_SCRIPT, PLAYER_RECOVERY_CLEAR_SCRIPT, playerRestoreScript, type PlayerRecoverySnapshot } from "./player-recovery-player.ts";
-import { uiScaleScript } from "./ui-scale.ts";
+import { appearanceScript } from "./appearance.ts";
 import { RecognitionBridge } from "../recognition/recognition.ts";
 import { FullscreenButtonBridge } from "../fullscreen/fullscreen.ts";
 import { ViewBridges } from "./view-bridges.ts";
@@ -204,7 +204,7 @@ export class PlayerController {
     reconnectMpv: () => this.mpv.reconnect(),
     clearSession: () => clearSession(browserStorage()),
     refreshWebPreload: () => this.webPreload.refresh(),
-    applyUiScale: () => this.applyUiScale(),
+    applyAppearance: () => this.applyAppearance(),
   };
   private compatibility: PlayerSnapshot["compatibility"] = { capabilities: null, status: "打开播放器后检测网页兼容性", checkedAt: 0 };
   private capabilityBusy = false;
@@ -764,7 +764,7 @@ export class PlayerController {
     void tryEvaluateInPlayer(FM_MODE_WATCH_SCRIPT).catch(error => console.warn("[NEMusic] FM mode", error));
     this.viewBridges.setEnabled(true);
     this.applyPlaybackBackend();
-    this.applyUiScale();
+    this.applyAppearance();
   }
 
   private refreshRecoverySnapshot(): void {
@@ -846,7 +846,7 @@ export class PlayerController {
         }
         throw new Error("网易云页面初始化失败，请点击刷新重试");
       }
-      this.applyUiScale();
+      this.applyAppearance();
       await this.unblock.installPageHook();
       if (this.view !== view) return;
       const temporary = this.restorePending ?? (this.settings.restoreSession ? await tryEvaluateInPlayer(PLAYER_RECOVERY_CHECKPOINT_SCRIPT) as PlayerRecoverySnapshot | null : null);
@@ -931,9 +931,9 @@ export class PlayerController {
     this.playback.apply();
   }
 
-  private applyUiScale(): void {
-    void tryEvaluateInPlayer(uiScaleScript(this.settings.uiScale), { awaitPromise: true }).catch(error => {
-      console.warn("[NEMusic] UI scale", error);
+  private applyAppearance(): void {
+    void tryEvaluateInPlayer(appearanceScript(this.settings), { awaitPromise: true }).catch(error => {
+      console.warn("[NEMusic] appearance", error);
     });
   }
 

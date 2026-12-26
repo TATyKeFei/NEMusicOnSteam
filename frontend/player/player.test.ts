@@ -24,6 +24,7 @@ import { parseLyrics, songLyricsScript, type SongLyrics } from "../now-playing/l
 import { SNAPSHOT_SCRIPT } from "./player-access.ts";
 import { PlaybackCoordinator } from "./playback-coordinator.ts";
 import { settingsEffectsFor } from "./settings-effects.ts";
+import { appearanceScript } from "./appearance.ts";
 import { PlayerWindowEvents } from "./window-events.ts";
 
 const source = stripTypeScriptTypes(
@@ -53,7 +54,7 @@ type Controller = {
   reload(): string;
   close(): string;
   shutdown(): void;
-  settings: { playbackBackend: string };
+  settings: { playbackBackend: string; uiScale: number; uiFont: string; lyricsFont: string };
   applyPlaybackBackend(): void;
   checkCompatibility(force?: boolean): Promise<void>;
   readPlaybackState(): Promise<TrackState | null>;
@@ -170,7 +171,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     STEAM_PAGE_FALLBACK_CLASSES: {},
     LIBRARY_ENTRY_FALLBACK_CLASSES,
     NAV_SELECTED_CLASS,
-    readSettings: () => ({ keepAliveWhenCollapsed: options.keepAliveWhenCollapsed ?? true, disableBackgroundThrottling: false, playbackBackend: options.playbackBackend ?? "web", restoreSession: options.restoreSession ?? true, resumeOnRestore: options.resumeOnRestore ?? false }),
+    readSettings: () => ({ uiScale: 1, uiFont: "", lyricsFont: "", keepAliveWhenCollapsed: options.keepAliveWhenCollapsed ?? true, disableBackgroundThrottling: false, playbackBackend: options.playbackBackend ?? "web", restoreSession: options.restoreSession ?? true, resumeOnRestore: options.resumeOnRestore ?? false }),
     browserStorage: () => null,
     findModule: () => null,
     browserId,
@@ -194,7 +195,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
       if (expression === PLAYER_RECOVERY_CHECKPOINT_SCRIPT) return options.checkpoint ?? null;
       return expression.includes("const snapshot =") || expression === "mpv-mute" ? true : null;
     },
-    uiScaleScript: () => "scale",
+    appearanceScript,
     releasePlayerSession() { sessionReleases++; },
     preparePlayerTarget: async () => {},
     playerRecoveryScript,
@@ -462,6 +463,8 @@ describe("player view reuse after Big Picture", () => {
     let ready!: (value: boolean) => void;
     const snapshot: PlayerRecoverySnapshot = { href: PLAYER_URL, current: { resourceId: "123" }, queue: [], position: 82, playing: true, volume: 0.4, mode: "playCycle" };
     const runtime = setup({ ready: () => new Promise(resolve => { ready = resolve; }), retire: async () => snapshot });
+    runtime.player.settings.uiFont = "思源黑体";
+    runtime.player.settings.lyricsFont = "Noto Serif CJK SC";
     runtime.setPopup(runtime.createPopup(7));
     runtime.player.open();
     await runtime.settle();
@@ -470,7 +473,7 @@ describe("player view reuse after Big Picture", () => {
     assert.deepEqual(runtime.evaluations, [PLAYER_READY_SCRIPT]);
     ready(true);
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.ok(runtime.evaluations.includes("scale"));
+    assert.ok(runtime.evaluations.includes(appearanceScript(runtime.player.settings)));
     assert.ok(runtime.evaluations.some(expression => expression.includes("const snapshot =")));
     assert.ok(runtime.evaluations.indexOf(FM_MODE_WATCH_SCRIPT) > runtime.evaluations.findIndex(script => script.includes("const snapshot =")));
   });

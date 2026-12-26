@@ -13,6 +13,8 @@ describe("settings", () => {
     assert.equal(sanitizeSettings({ mpvCrossfade: "standard" }).mpvCrossfade, "standard");
     assert.equal(sanitizeSettings({ mpvCrossfade: "invalid" }).mpvCrossfade, "off");
     assert.equal(settings.uiScale, 1);
+    assert.equal(settings.uiFont, "");
+    assert.equal(settings.lyricsFont, "");
     assert.equal(settings.keepAliveWhenCollapsed, true);
     assert.equal("launcher" in settings, false);
     assert.equal(settings.downloadDirectory, "");
@@ -24,6 +26,23 @@ describe("settings", () => {
     assert.equal(uiScaleOr(9, 1), 1.5);
     assert.equal(uiScaleOr(0.1, 1), 0.8);
     assert.equal(uiScaleOr("125%", 1), 1);
+  });
+
+  it("saves and resets interface and lyrics fonts independently", () => {
+    let raw = '{"uiScale":1.25}';
+    const storage = { getItem: () => raw, setItem: (_key: string, value: string) => { raw = value; } };
+    const old = readSettings(storage);
+    assert.equal(old.uiFont, "");
+    assert.equal(old.lyricsFont, "");
+    writeSettings(storage, { ...old, uiFont: ' "思源黑体" ', lyricsFont: " Noto Serif CJK SC " });
+    assert.equal(readSettings(storage).uiFont, "思源黑体");
+    assert.equal(readSettings(storage).lyricsFont, "Noto Serif CJK SC");
+    writeSettings(storage, { ...readSettings(storage), uiFont: "" });
+    assert.equal(readSettings(storage).uiFont, "");
+    assert.equal(readSettings(storage).lyricsFont, "Noto Serif CJK SC");
+    assert.equal(readSettings(storage).uiScale, 1.25);
+    assert.equal(sanitizeSettings({ uiFont: 123 }).uiFont, "");
+    assert.equal(sanitizeSettings({ lyricsFont: "a; color: red" }).lyricsFont, "");
   });
 
   it("preserves existing automatic transitions and accepts the new crossfade mode", () => {

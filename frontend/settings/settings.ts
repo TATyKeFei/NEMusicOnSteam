@@ -1,6 +1,7 @@
 import { DEFAULT_DOWNLOAD_NAME_TEMPLATE, DEFAULT_DOWNLOAD_QUALITY, isDownloadQuality } from "../download/download-player.ts";
 import { DEFAULT_UNBLOCK_SOURCES, sanitizeUnblockSources, type UnblockSource } from "../unblock/sources.ts";
 import { DEFAULT_GAME_PROFILES, sanitizeGameProfiles, type GameProfile } from "../playback/game-profile.ts";
+import { fontFamilyName } from "./fonts.ts";
 
 export type NotificationMode = "system" | "steam" | "none";
 export type NotificationSettingsMode = "unified" | "independent";
@@ -35,6 +36,8 @@ export type PlayerSettings = {
   unblockEnabled: boolean;
   unblockSources: UnblockSource[];
   uiScale: number;
+  uiFont: string;
+  lyricsFont: string;
   openOnStart: boolean;
   keepAliveWhenCollapsed: boolean;
   disableBackgroundThrottling: boolean;
@@ -68,6 +71,8 @@ export const defaultSettings: PlayerSettings = {
   unblockEnabled: false,
   unblockSources: DEFAULT_UNBLOCK_SOURCES,
   uiScale: 1,
+  uiFont: "",
+  lyricsFont: "",
   openOnStart: false,
   keepAliveWhenCollapsed: true,
   disableBackgroundThrottling: true,
@@ -166,6 +171,8 @@ export function sanitizeSettings(value: unknown): PlayerSettings {
     unblockEnabled: booleanOr(record.unblockEnabled, defaultSettings.unblockEnabled),
     unblockSources: sanitizeUnblockSources(record.unblockSources),
     uiScale: uiScaleOr(record.uiScale, defaultSettings.uiScale),
+    uiFont: fontFamilyName(record.uiFont),
+    lyricsFont: fontFamilyName(record.lyricsFont),
     openOnStart: booleanOr(record.openOnStart, defaultSettings.openOnStart),
     keepAliveWhenCollapsed: booleanOr(record.keepAliveWhenCollapsed, defaultSettings.keepAliveWhenCollapsed),
     disableBackgroundThrottling: booleanOr(record.disableBackgroundThrottling, defaultSettings.disableBackgroundThrottling),

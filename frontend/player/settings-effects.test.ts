@@ -34,13 +34,19 @@ describe("settings effects", () => {
       restoreSession: false, preloadNext: true, uiScale: 1.25,
     }), [
       "resetUnblock", "installUnblockPageHook", "applyPlaybackBackend", "reconnectMpd",
-      "reconnectMpv", "clearSession", "refreshWebPreload", "applyUiScale",
+      "reconnectMpv", "clearSession", "refreshWebPreload", "applyAppearance",
     ]);
   });
 
   it("leaves playback and saved sessions alone for unrelated settings", () => {
     assert.deepEqual(settingsEffectsFor({}), []);
     assert.deepEqual(settingsEffectsFor({ restoreSession: true, notificationMode: "none", openOnStart: false }), []);
-    assert.deepEqual(settingsEffectsFor({ uiScale: 1 }), ["applyUiScale"]);
+    assert.deepEqual(settingsEffectsFor({ uiScale: 1 }), ["applyAppearance"]);
+  });
+
+  it("applies font changes and resets once without restarting playback", () => {
+    assert.deepEqual(settingsEffectsFor({ uiFont: "思源黑体" }), ["applyAppearance"]);
+    assert.deepEqual(settingsEffectsFor({ lyricsFont: "" }), ["applyAppearance"]);
+    assert.deepEqual(settingsEffectsFor({ uiScale: 1.25, uiFont: "", lyricsFont: "Noto Serif CJK SC" }), ["applyAppearance"]);
   });
 });

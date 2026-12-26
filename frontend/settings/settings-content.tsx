@@ -1,5 +1,6 @@
 import { AudioSettings, SleepSettings, DownloadTasks, Diagnostics } from "./settings-extras.tsx";
 import { GameProfileSettings } from "./settings-game-profiles.tsx";
+import { FontSettings } from "./settings-fonts.tsx";
 import { Dropdown, Field, TextField, Toggle } from "millennium";
 import { SettingsActions, SettingsButton } from "./settings-controls.tsx";
 import { useEffect, useState } from "react";
@@ -55,6 +56,7 @@ function identityText(identity: PlayerSnapshot["together"]["identity"]): string 
 
 export function SettingsContent({ player }: { player: PlayerController }) {
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>(() => player.snapshot());
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [directory, setDirectory] = useState(() => snapshot.settings.downloadDirectory);
   const [nameTemplate, setNameTemplate] = useState(() => snapshot.settings.downloadNameTemplate);
   const [unblockSources, setUnblockSources] = useState(() => snapshot.settings.unblockSources.join(", "));
@@ -260,7 +262,7 @@ export function SettingsContent({ player }: { player: PlayerController }) {
       </Field>
       <DownloadTasks player={player} snapshot={snapshot} />
       </details>
-      <details style={{ marginBottom: 14 }}>
+      <details style={{ marginBottom: 14 }} onToggle={event => setAppearanceOpen(event.currentTarget.open)}>
         <summary style={{ padding: "12px 0", cursor: "pointer", fontSize: 17 }}>界面与启动</summary>
       <Field
         label="网易云界面缩放"
@@ -273,6 +275,7 @@ export function SettingsContent({ player }: { player: PlayerController }) {
           onChange={option => setSnapshot(player.updateSettings({ uiScale: Number(option.data) }))}
         />
       </Field>
+      {appearanceOpen && <FontSettings player={player} settings={settings} />}
       <Field label="启动时打开" description="Steam 主窗口出现后自动展开播放器。" bottomSeparator="standard">
         <Toggle
           value={settings.openOnStart}
