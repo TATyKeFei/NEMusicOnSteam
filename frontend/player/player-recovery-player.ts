@@ -1,4 +1,5 @@
 import { PLAYER_ACCESS_SCRIPT } from "./player-access.ts";
+import { FM_MODE_HELPERS } from "./fm-mode.ts";
 
 export type PlayerRecoverySnapshot = {
   accountId?: string;
@@ -9,6 +10,7 @@ export type PlayerRecoverySnapshot = {
   playing: boolean;
   volume: number;
   mode: string;
+  lastPlayingMode?: string;
 };
 
 const PLAYER_READY_ACCESS_SCRIPT = `
@@ -71,6 +73,7 @@ export function playerRecoveryScript(knownQueueRevision?: string): string {
     playing: playing?.playingState === 2,
     volume: Number.isFinite(playing?.playingVolume) ? playing.playingVolume : 1,
     mode: playing?.playingMode || 'playOrder',
+    ...(playing?.playingMode === 'playFm' ? { lastPlayingMode: playing.lastPlayingMode } : {}),
   } };
 })()`;
 }
@@ -81,6 +84,7 @@ export const PLAYER_RETIRE_SCRIPT = `(async () => {
   ${PLAYER_ACCESS_SCRIPT}
   globalThis.__NEMusicOnSteamRetired = true;
   globalThis.__NEMusicOnSteamStateWatch?.stop();
+  globalThis.__NEMusicOnSteamFmModeWatch?.stop();
   if (typeof HTMLMediaElement !== 'undefined') {
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
@@ -110,12 +114,20 @@ export function playerRestoreScript(snapshot: PlayerRecoverySnapshot): string {
     const snapshot = ${JSON.stringify(snapshot)};
     ${PLAYER_ACCESS_SCRIPT}
     ${PLAYER_READY_ACCESS_SCRIPT}
+    ${FM_MODE_HELPERS}
     const store = await waitForPlayerReady();
     if (!store) throw new Error('网易云页面尚未完成初始化，未恢复播放');
     if (!snapshot.current) return true;
     if (snapshot.accountId && String(store.getState()?.host?.uid || '') !== snapshot.accountId) throw new Error('登录账号已改变，未恢复其他账号的播放队列');
+    const mode = { playingMode: snapshot.mode };
+    if (snapshot.mode === 'playFm') {
+      const state = store.getState();
+      const previous = queueMode(snapshot.lastPlayingMode, state.playing.playingMode, state.playing.lastPlayingMode);
+      if (isQueueTrack(snapshot.current, snapshot.queue, state.fmPlaying?.current)) mode.playingMode = previous;
+      else mode.lastPlayingMode = previous;
+    }
     await store.dispatch({ type: 'playingList/onUpdate', payload: { curPlayingList: snapshot.queue } });
-    await store.dispatch({ type: 'playing/onUpdate', payload: { playingMode: snapshot.mode } });
+    await store.dispatch({ type: 'playing/onUpdate', payload: mode });
     await store.dispatch({ type: 'playing/setVolume', payload: { volume: snapshot.volume } });
     await store.dispatch({ type: 'playing/setPlaying', payload: {
       trackIn: snapshot.current,

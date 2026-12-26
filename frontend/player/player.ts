@@ -16,6 +16,7 @@ import { sleepGuardScript } from "../playback/sleep-player.ts";
 import { saveSession, readSession, clearSession } from "./session.ts";
 import { collectDiagnostics } from "../runtime/diagnostics.ts";
 import { CAPABILITIES_SCRIPT, type PlayerCapabilities } from "./capabilities.ts";
+import { FM_MODE_WATCH_SCRIPT } from "./fm-mode.ts";
 import { GameProfileSession } from "../playback/game-profile.ts";
 import { commandScript, type Command } from "../mpris/mpris-player.ts";
 import { EXTERNAL_MUTE_SCRIPT } from "../playback/external-audio-player.ts";
@@ -760,6 +761,7 @@ export class PlayerController {
   private enableViewBridges(): void {
     this.compatibility = { capabilities: null, status: "正在检测网页兼容性", checkedAt: 0 };
     this.capabilityCandidate = "";
+    void tryEvaluateInPlayer(FM_MODE_WATCH_SCRIPT).catch(error => console.warn("[NEMusic] FM mode", error));
     this.viewBridges.setEnabled(true);
     this.applyPlaybackBackend();
     this.applyUiScale();

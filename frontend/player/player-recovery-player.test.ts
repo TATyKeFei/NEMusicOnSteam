@@ -141,6 +141,32 @@ describe("player recovery state", () => {
     assert.equal(result.snapshot.mode, "playCycle");
   });
 
+  it("keeps the mode to return to when a private FM session is restored", async () => {
+    const runtime = setup();
+    Object.assign(runtime.state.playing, { playingMode: "playFm", lastPlayingMode: "playRandom" });
+    Object.assign(runtime.state.playing.curPlaying, { scene: "fm" });
+    const { snapshot } = runInNewContext(PLAYER_RECOVERY_SCRIPT, runtime.context);
+    Object.assign(runtime.state.playing, { playingMode: "playCycle", lastPlayingMode: "playFm" });
+    await runInNewContext(playerRestoreScript(snapshot), runtime.context);
+    const mode = runtime.actions.find(action => action.type === "playing/onUpdate")?.payload;
+    assert.equal(mode?.playingMode, "playFm");
+    assert.equal(mode?.lastPlayingMode, "playRandom");
+  });
+
+  it("repairs old FM snapshots without putting an ordinary song back into FM", async () => {
+    for (const scene of ["fm", "playlist"]) {
+      const runtime = setup();
+      const { snapshot } = runInNewContext(PLAYER_RECOVERY_SCRIPT, runtime.context);
+      snapshot.mode = "playFm";
+      snapshot.current.scene = scene;
+      Object.assign(runtime.state.playing, { playingMode: "playFm", lastPlayingMode: "playFm" });
+      await runInNewContext(playerRestoreScript(snapshot), runtime.context);
+      const mode = runtime.actions.find(action => action.type === "playing/onUpdate")?.payload;
+      assert.equal(mode?.playingMode, scene === "fm" ? "playFm" : "playCycle");
+      if (scene === "fm") assert.equal(mode?.lastPlayingMode, "playCycle");
+    }
+  });
+
   it("does not claim an unrelated NetEase page", () => {
     assert.equal(runInNewContext(PLAYER_RECOVERY_SCRIPT, setup({ owned: false }).context), null);
   });

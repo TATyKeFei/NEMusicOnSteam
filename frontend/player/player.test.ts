@@ -16,6 +16,7 @@ import { ViewBridges } from "./view-bridges.ts";
 import { notificationModeFor } from "../settings/settings.ts";
 import { GameProfileSession } from "../playback/game-profile.ts";
 import { CAPABILITIES_SCRIPT } from "./capabilities.ts";
+import { FM_MODE_WATCH_SCRIPT } from "./fm-mode.ts";
 import type { PlayerCapabilities } from "./capabilities.ts";
 import type { TrackState } from "../mpris/mpris.ts";
 import { commandScript, type Command } from "../mpris/mpris-player.ts";
@@ -132,6 +133,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     MprisBridge: FakeBridge,
     GameProfileSession,
     CAPABILITIES_SCRIPT,
+    FM_MODE_WATCH_SCRIPT,
     ViewBridges,
     mprisHelper: {},
     steamToast() {},
@@ -470,6 +472,7 @@ describe("player view reuse after Big Picture", () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.ok(runtime.evaluations.includes("scale"));
     assert.ok(runtime.evaluations.some(expression => expression.includes("const snapshot =")));
+    assert.ok(runtime.evaluations.indexOf(FM_MODE_WATCH_SCRIPT) > runtime.evaluations.findIndex(script => script.includes("const snapshot =")));
   });
 
   it("reloads a broken React page once without restoring into its incomplete store", async () => {
