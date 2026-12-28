@@ -241,48 +241,6 @@ class MpvPlaybackTests(unittest.TestCase):
         self.service.mixer.prepare.assert_not_called()
 
 
-class MpvAnalyzeTests(unittest.TestCase):
-    def setUp(self):
-        with patch("mpv_helper.MpvProcess"), patch.object(MpvService, "start_http"):
-            self.service = MpvService("/tmp/mpv-analyze-test", "token")
-
-    @patch("mpv_helper.track_features")
-    @patch("mpv_helper.sample_track")
-    def test_analyze_uses_the_cache_and_skips_invalid_items(self, sample, features):
-        features.return_value = {"bpm": 120.0, "energy": 0.3, "key": "8B", "keyConfidence": 0.5}
-        sample.return_value = object()
-        result = self.service.analyze({"tracks": [
-            {"trackId": "1", "url": "https://audio.example/1.mp3"},
-            {"trackId": "1", "url": "https://audio.example/1.mp3?fresh=1"},
-            {"trackId": "2", "url": "not-a-url"},
-            {"trackId": "", "url": "https://audio.example/3.mp3"},
-            "junk",
-        ]})
-        # 同曲换 URL 也命中缓存；无效条目直接跳过。
-        self.assertEqual(result["tracks"], [{"trackId": "1", "bpm": 120.0, "energy": 0.3,
-                                             "key": "8B", "keyConfidence": 0.5}])
-        self.assertEqual(sample.call_count, 1)
-        self.assertEqual(features.call_count, 1)
-        self.assertEqual(sample.call_args[0][2], 18)
-
-    @patch("mpv_helper.track_features")
-    @patch("mpv_helper.sample_track")
-    def test_analyze_does_not_cache_failed_decodes(self, sample, features):
-        sample.return_value = None
-        features.return_value = None
-        result = self.service.analyze({"tracks": [{"trackId": "9", "url": "https://audio.example/9.mp3"}]})
-        self.assertEqual(result, {"tracks": []})
-        features.assert_called_once_with(None)
-        self.assertEqual(self.service.features, {})
-
-    def test_analyze_rejects_empty_and_oversized_batches(self):
-        with self.assertRaises(ValueError):
-            self.service.analyze({"tracks": []})
-        with self.assertRaises(ValueError):
-            self.service.analyze({"tracks": [{"trackId": str(index), "url": "https://audio.example/x.mp3"}
-                                             for index in range(9)]})
-
-
 if __name__ == "__main__":
     unittest.main()
 

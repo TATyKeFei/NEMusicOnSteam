@@ -9,15 +9,12 @@ import threading
 import time
 from playback_http import PlaybackHttpService
 from audio_source import audio_headers
-from track_analysis import ANALYZE_WINDOW, sample_track, track_features
 from pcm_mixer import PcmMixer, PROFILES, RAW_OPTIONS
 from download_files import find_downloaded_song
 
 
 SOCKET_NAME = "mpv.sock"
 STARTUP_TIMEOUT = 10
-ANALYZE_MAX_TRACKS = 8
-ANALYZE_CACHE_LIMIT = 512
 
 # Millennium 3.6.3 起辅助进程运行在 SteamRT3 容器里，容器的 /usr/bin 没有
 # mpv/ffmpeg；宿主机程序从这里挂载，同时需要宿主动态库和 GI typelib。
@@ -330,7 +327,6 @@ class MpvService(PlaybackHttpService):
         self.track = {}
         self.rate = 1.0
         self.closed = threading.Event()
-        self.features = {}
         self.mixer = None
         self.mpv = MpvProcess(runtime_dir)
         self.start_http()
@@ -417,43 +413,6 @@ class MpvService(PlaybackHttpService):
     def metadata(payload):
         return {key: str(payload.get(key) or (payload.get("title") if key == "trackId" else "") or "").strip()
                 for key in ("title", "artist", "album", "artUrl", "trackId")}
-
-    def analyze(self, payload):
-        """按请求离线分析几首歌的开头（BPM/能量/调性），供歌单智能排序使用。
-
-        不持操作锁：分析期间暂停、停止、切歌都要照常生效；结果按 trackId 缓存。
-        """
-        if self.closed.is_set():
-            raise RuntimeError("mpv 后端已关闭")
-        tracks = payload.get("tracks")
-        if not isinstance(tracks, list) or not tracks:
-            raise ValueError("缺少要分析的歌曲")
-        if len(tracks) > ANALYZE_MAX_TRACKS:
-            raise ValueError(f"一次最多分析 {ANALYZE_MAX_TRACKS} 首")
-        environment = MpvProcess.clean_environment()
-        results = []
-        seen = set()
-        for item in tracks:
-            if not isinstance(item, dict):
-                continue
-            track_id = str(item.get("trackId") or "").strip()
-            url = str(item.get("url") or "")
-            if not track_id or track_id in seen or not url.startswith(("http://", "https://")):
-                continue
-            seen.add(track_id)
-            # 逐首刷新活跃时间：长批次也不会被空闲回收掐断。
-            with self.lock:
-                self.last_seen = time.monotonic()
-            feature = self.features.get(track_id)
-            if feature is None:
-                feature = track_features(sample_track(url, environment, ANALYZE_WINDOW))
-                if feature is not None:
-                    if len(self.features) >= ANALYZE_CACHE_LIMIT:
-                        self.features.pop(next(iter(self.features)))
-                    self.features[track_id] = feature
-            if feature is not None:
-                results.append({"trackId": track_id, **feature})
-        return {"tracks": results}
 
     def load(self, payload):
         with self.operations:

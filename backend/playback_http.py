@@ -131,13 +131,13 @@ class PlaybackHttpService:
                     except (RuntimeError, OSError, ValueError) as error:
                         self.reply(400, {"error": str(error)})
                     return
-                if self.path in ("/analyze", "/prepare") and hasattr(service, self.path[1:]):
+                if self.path == "/prepare" and hasattr(service, "prepare"):
                     payload = self.read_payload()
                     if payload is None:
                         self.reply(400, {"error": "无效请求"})
                         return
                     try:
-                        self.reply(200, getattr(service, self.path[1:])(payload))
+                        self.reply(200, service.prepare(payload))
                     except (RuntimeError, OSError, ValueError) as error:
                         self.reply(400, {"error": str(error)})
                     return

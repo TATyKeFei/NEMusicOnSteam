@@ -140,7 +140,6 @@ local helpers = {
             { "backend/mpv_helper.py", "helper.py", "helper" },
             { "backend/download_files.py", "download_files.py", "download-files" },
             { "backend/pcm_mixer.py", "pcm_mixer.py", "pcm-mixer" },
-            { "backend/track_analysis.py", "track_analysis.py", "track-analysis" },
             { "backend/audio_source.py", "audio_source.py", "audio-source" },
             { "backend/playback_http.py", "playback_http.py", "playback-http" },
         },
