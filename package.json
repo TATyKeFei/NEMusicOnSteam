@@ -4,13 +4,16 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "dev": "node scripts/build-unblock.mjs && starlight watch",
+    "dev": "node scripts/build-unblock.mjs && node scripts/build-page.mjs --watch",
     "test": "node --experimental-strip-types --test frontend/*.test.ts frontend/**/*.test.ts tests/backend/*.test.cjs",
     "test:python": "python3 scripts/test-python.py",
     "test:lua": "lua tests/lua/backend-lifecycle.lua",
     "check": "npm run typecheck && npm test && npm run test:python && npm run test:lua",
     "typecheck": "tsc --noEmit",
-    "prepare": "starlight lsp"
+    "prepare": "starlight lsp",
+    "prebuild": "node scripts/build-page.mjs",
+    "pretypecheck": "node scripts/build-page.mjs",
+    "pretest": "node scripts/build-page.mjs"
   },
   "devDependencies": {
     "@unblockneteasemusic/server": "0.28.0",

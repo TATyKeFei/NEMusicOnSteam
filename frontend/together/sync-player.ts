@@ -2,6 +2,7 @@ import { PLAYER_ACCESS_SCRIPT } from "../player/player-access.ts";
 import { ROOM_HOST_HELPER } from "./together-role.ts";
 import { ROOM_QUEUE_HELPER } from "./queue.ts";
 import { ROOM_STATUS_HELPER, PROFILE_HELPER } from "./room-scripts.ts";
+import { SYNC_BUNDLE } from "./sync.generated.ts";
 
 /**
  * 调整播放指令上报开关（async:listenTogetherPlayStatus.isCanReport）：房主打开，成员关掉。
@@ -93,6 +94,7 @@ ${ROOM_HOST_HELPER}
  * 「不是同一首歌」。
  */
 export const TOGETHER_SYNC_PULL_SCRIPT = `(() => {
+  ${SYNC_BUNDLE}
   ${PLAYER_ACCESS_SCRIPT}
 ${ROOM_HOST_HELPER}
 ${ROOM_STATUS_HELPER}
@@ -124,6 +126,9 @@ ${PROFILE_HELPER}
       && ['together', 'togetherOwner'].includes(String(fresh.status || ''))
       && String(fresh.roomInfo?.roomId || globalThis.__NEMusicOnSteamRoom?.roomId || '') === roomId;
   };
+  const pageTools = typeof roomSync !== 'undefined' && roomSync.install
+    ? roomSync.install({ store: playerStore, own, activeRoom })
+    : null;
   const cancelled = () => ({ ok: true, applied: false, reason: '房间已变更，忽略旧快照' });
   const REPORT_RETRY = 1000;
   const REPORT_WAIT = 10000;
@@ -222,7 +227,7 @@ ${ROOM_QUEUE_HELPER}
     const raw = Array.isArray(picked) ? picked
       : (Array.isArray(picked?.result) ? picked.result
         : (Array.isArray(fallback?.result) ? fallback.result : (Array.isArray(fallback) ? fallback : [])));
-    return songIds(raw);
+    return (pageTools?.songIds || songIds)(raw);
   };
   /**
    * 页面 playTracks 吃的那一份：syncPlayList 内部传的永远是 displayList.result（不分播放模式），
@@ -235,7 +240,7 @@ ${ROOM_QUEUE_HELPER}
       : (Array.isArray(playlist.displayList?.result) ? playlist.displayList.result
         : (Array.isArray(playlist.randomList?.result) ? playlist.randomList.result
           : (Array.isArray(playlist.randomList) ? playlist.randomList : [])));
-    return songIds(raw);
+    return (pageTools?.songIds || songIds)(raw);
   };
   /** 当前在播的歌。resourceId 和 trackId 都是字符串化的 id，任一能用就行。 */
   const currentSong = () => {
