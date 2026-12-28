@@ -75,6 +75,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
   const backendChanges: string[] = [];
   let releaseMpvStop: Promise<void> | null = null;
   const bridgeDisables: { enabled: boolean; restoreWeb?: boolean }[] = [];
+  const headerButtonChanges: { button: string; enabled: boolean }[] = [];
   let onFullscreenRequest: ((active: boolean, fillWindow: boolean) => void) | null = null;
   let chromeHandlers: ChromeHandlers | null = null;
   let webState: TrackState | null = null;
@@ -159,11 +160,14 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     readSession: () => options.saved ?? null,
     notificationModeFor,
     clearSession() {},
-    RecognitionBridge: FakeBridge,
+    RecognitionBridge: class extends FakeBridge {
+      setEnabled(enabled: boolean) { headerButtonChanges.push({ button: "recognition", enabled }); }
+    },
     QualityBridge: FakeBridge,
     TogetherBridge: FakeBridge,
     DownloadBridge: FakeBridge,
     FullscreenButtonBridge: class extends FakeBridge {
+      setEnabled(enabled: boolean) { headerButtonChanges.push({ button: "fullscreen", enabled }); }
       refresh(callback: (active: boolean, fillWindow: boolean) => void) { onFullscreenRequest = callback; }
     },
     STEAM_PAGE_FALLBACK_CLASSES: {},
@@ -215,6 +219,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     unregistrations: () => unregistrations,
     sessionReleases: () => sessionReleases,
     bridgeDisables,
+    headerButtonChanges,
     backendChanges,
     audioCommands, mpvState, mpdState,
     setWebState(state: TrackState | null) { webState = state; },
@@ -453,6 +458,28 @@ describe("library menu actions", () => {
 });
 
 describe("player view reuse after Big Picture", () => {
+  it("starts both header buttons while playback readiness is pending and stops them on close", async () => {
+    let ready!: (value: boolean) => void;
+    const runtime = setup({ ready: () => new Promise(resolve => { ready = resolve; }) });
+    runtime.setPopup(runtime.createPopup(7));
+    runtime.player.open();
+    await runtime.settle();
+    runtime.headerButtonChanges.length = 0;
+    const finish = runtime.created[0].callbacks.get("finished-request")!;
+    finish("https://example.com/");
+    assert.deepEqual(runtime.headerButtonChanges, []);
+    finish(PLAYER_URL);
+    assert.deepEqual(runtime.headerButtonChanges, [
+      { button: "recognition", enabled: true }, { button: "fullscreen", enabled: true },
+    ]);
+    runtime.player.close();
+    ready(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(runtime.headerButtonChanges.slice(2), [
+      { button: "recognition", enabled: false }, { button: "fullscreen", enabled: false },
+    ]);
+  });
+
   it("discards state reads and compatibility checks from before a same-view reload", async () => {
     let release!: (value: PlayerCapabilities | null) => void;
     const old = new Promise<PlayerCapabilities | null>(resolve => { release = resolve; });

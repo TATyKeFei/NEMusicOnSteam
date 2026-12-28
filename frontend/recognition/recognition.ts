@@ -52,6 +52,7 @@ export class RecognitionBridge {
   }
 
   setEnabled(enabled: boolean): void {
+    if (enabled === Boolean(this.timer)) return;
     const generation = ++this.generation;
     if (!enabled) {
       this.timers.clearInterval(this.timer);
@@ -71,7 +72,7 @@ export class RecognitionBridge {
       }
       return;
     }
-    if (this.timer || !this.dependencies.supported()) return;
+    if (!this.dependencies.supported()) return;
     this.timer = this.timers.setInterval((): void => void this.install(), 2000);
     void this.install();
   }

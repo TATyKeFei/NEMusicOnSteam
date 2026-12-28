@@ -24,6 +24,16 @@ function setup(discover = async () => "http://localhost:1|old-token") {
 }
 
 describe("recognition helper lifecycle", () => {
+  it("keeps an in-flight install when enabled again after page load", async () => {
+    let resolve!: (value: string) => void;
+    const player = setup(() => new Promise(done => { resolve = done; }));
+    player.bridge.setEnabled(true);
+    player.bridge.setEnabled(true);
+    resolve("http://localhost:1|old-token");
+    await flush();
+    assert.equal(player.scripts.length, 1);
+  });
+
   it("refreshes the injected configuration after the shared helper restarts", async () => {
     const player = setup();
     player.bridge.setEnabled(true);

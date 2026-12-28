@@ -211,8 +211,9 @@ export class PlayerController {
   private readonly subscribers = new Set<(snapshot: PlayerSnapshot) => void>();
   private lastPublished = "";
   private readonly viewBridges = new ViewBridges([
-    this.mpris, this.recognition, this.fullscreenButton, this.quality, this.together, this.download, this.webPreload,
+    this.mpris, this.quality, this.together, this.download, this.webPreload,
   ]);
+  private readonly headerButtons = new ViewBridges([this.recognition, this.fullscreenButton]);
   private steamPageSelectors: SteamPageSelectors = STEAM_PAGE_FALLBACK_CLASSES;
   private libraryClasses: LibraryEntryClasses = LIBRARY_ENTRY_FALLBACK_CLASSES;
   private selectedNavClass = NAV_SELECTED_CLASS;
@@ -747,6 +748,7 @@ export class PlayerController {
     if (typeof url === "string" && url !== "" && !isPlayerDocument(url)) return;
     this.loaded = true;
     this.recovery.beginPage();
+    this.headerButtons.setEnabled(true);
     const view = this.viewport.view;
     this.status = "等待网易云页面初始化";
     void this.restoreView(view, this.recovery.epoch);
@@ -804,6 +806,7 @@ export class PlayerController {
     const parentClosed = this.viewport.owner?.closed === true && this.booted;
     this.viewport.detach();
     if (this.viewport.fullscreen) this.viewport.setFullscreen(false);
+    this.headerButtons.setEnabled(false);
     this.viewBridges.setEnabled(false);
     if (!parentClosed) this.stopExternalPlayback();
     releasePlayerSession();
@@ -852,6 +855,7 @@ export class PlayerController {
     const client = sharedSteamClient() ?? this.viewport.client ?? this.viewport.owner?.SteamClient;
     this.destroying = true;
     this.viewport.detach();
+    this.headerButtons.setEnabled(false);
     this.viewBridges.setEnabled(false);
     releasePlayerSession();
     this.loaded = false;
