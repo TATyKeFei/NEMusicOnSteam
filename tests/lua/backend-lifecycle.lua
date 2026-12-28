@@ -164,7 +164,7 @@ print("PASS optional matcher starts on demand and stops on disable")
 local packaged = fixture(true)
 assert(packaged.backend.mpris_endpoint():match("^http://"))
 local directory = packaged.launches[1].directory
-for _, name in ipairs({ "helper.py", "recognition.py", "audio_source.py", "download_files.py", "audio_tags.py", "token" }) do
+for _, name in ipairs({ "helper.py", "mpris_http.py", "mpris_notifications.py", "mpris_downloads.py", "recognition.py", "audio_source.py", "download_files.py", "audio_tags.py", "token" }) do
     assert(packaged.files[directory .. "/" .. name], "missing helper dependency: " .. name)
 end
 packaged.unload()

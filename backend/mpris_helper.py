@@ -20,6 +20,9 @@ from download_files import (
 
 from gi.repository import Gio, GLib
 from recognition import RecognitionService
+from mpris_http import make_handler as make_http_handler
+from mpris_notifications import notify_track as notify_track_impl, load_notification_cover as load_notification_cover_impl, finish_notification_cover as finish_notification_cover_impl, send_notification as send_notification_impl, on_notification_sent as on_notification_sent_impl
+from mpris_downloads import download_snapshot as download_snapshot_impl, start_download as start_download_impl, cancel_download as cancel_download_impl, run_download as run_download_impl
 
 try:
     import gi
@@ -114,277 +117,22 @@ class MprisService:
         self.server.daemon_threads = True
 
     def make_handler(self):
-        service = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                pass
-
-            def reply(self, code, payload):
-                body = b"" if code == 204 else json.dumps(payload).encode("utf-8")
-                try:
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Access-Control-Allow-Headers", "X-NEMusic-Token, Content-Type")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Private-Network", "true")
-                    self.send_header("Access-Control-Max-Age", "600")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(body)
-                except CLIENT_GONE_ERRORS:
-                    # /commands 的长轮询经常在调用方已经离开后才返回（页面刷新、
-                    # HMR、fetch 被中断）。让连接安静地关掉，而不是抛出一堆回溯。
-                    self.close_connection = True
-
-            def do_OPTIONS(self):
-                self.reply(204, {})
-
-            def authorized(self):
-                if self.headers.get("X-NEMusic-Token") != service.token:
-                    self.reply(403, {"error": "forbidden"})
-                    return False
-                return True
-
-            def read_payload(self):
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if length < 0 or length > 65536:
-                        raise ValueError("invalid length")
-                    payload = json.loads(self.rfile.read(length))
-                    if not isinstance(payload, dict):
-                        raise ValueError("invalid payload")
-                    return payload
-                except (ValueError, json.JSONDecodeError):
-                    return None
-
-            def do_GET(self):
-                if not self.authorized():
-                    return
-                if self.path in ("/recognition", "/recognition/engine"):
-                    with service.lock:
-                        service.last_seen = time.monotonic()
-                    try:
-                        payload = {"source": service.recognition.engine()} if self.path.endswith("/engine") else service.recognition.snapshot()
-                        self.reply(200, payload)
-                    except Exception as error:
-                        self.reply(502, {"error": "识曲引擎加载失败：" + str(error)})
-                    return
-                if self.path in ("/commands", "/commands?wait=1"):
-                    with service.command_ready:
-                        service.last_seen = time.monotonic()
-                        if self.path == "/commands?wait=1":
-                            service.command_ready.wait_for(lambda: bool(service.commands), timeout=10)
-                        commands, service.commands = service.commands, []
-                    self.reply(200, commands)
-                    return
-                if self.path == "/download":
-                    with service.lock:
-                        service.last_seen = time.monotonic()
-                    self.reply(200, service.download_snapshot())
-                    return
-                self.reply(404, {})
-
-            def do_POST(self):
-                if not self.authorized():
-                    return
-                if self.path in ("/recognition/start", "/recognition/match", "/recognition/cancel"):
-                    payload = self.read_payload()
-                    if payload is None:
-                        self.reply(400, {"error": "无效请求"})
-                        return
-                    with service.lock:
-                        service.last_seen = time.monotonic()
-                    try:
-                        if self.path.endswith("/start"):
-                            self.reply(202, {"id": service.recognition.start(payload.get("source"))})
-                        elif not isinstance(payload.get("id"), str) or not payload["id"]:
-                            self.reply(400, {"error": "缺少识曲任务编号"})
-                        elif self.path.endswith("/match"):
-                            service.recognition.submit(payload["id"], payload.get("fingerprint"))
-                            self.reply(202, {})
-                        else:
-                            service.recognition.cancel(payload["id"])
-                            self.reply(200, {})
-                    except ValueError as error:
-                        self.reply(400, {"error": str(error)})
-                    return
-                if self.path == "/shutdown":
-                    self.reply(200, {})
-                    GLib.idle_add(service.loop.quit)
-                    return
-                if self.path == "/download/cancel":
-                    payload = self.read_payload()
-                    if payload is None or not isinstance(payload.get("id"), str):
-                        self.reply(400, {"error": "缺少下载任务编号"})
-                        return
-                    self.reply(200, {"cancelled": service.cancel_download(payload["id"])})
-                    return
-                if self.path == "/download":
-                    payload = self.read_payload()
-                    if payload is None:
-                        self.reply(400, {})
-                        return
-                    try:
-                        job = service.start_download(payload.get("url"), payload.get("filename"), payload.get("directory"), payload.get("type"), payload)
-                    except ValueError as error:
-                        self.reply(400, {"error": str(error)})
-                        return
-                    if job is None:
-                        self.reply(409, {"error": "已有下载任务在进行"})
-                        return
-                    self.reply(202, {"started": True, "skipped": bool(job.get("skipped")), "path": job.get("path", "")})
-                    return
-                if self.path != "/state":
-                    self.reply(404, {})
-                    return
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if length < 0 or length > 65536:
-                        raise ValueError("invalid length")
-                    state = json.loads(self.rfile.read(length))
-                    if not isinstance(state, dict):
-                        raise ValueError("invalid state")
-                except (ValueError, json.JSONDecodeError):
-                    self.reply(400, {})
-                    return
-                with service.lock:
-                    previous = service.state
-                    incoming = state
-                    state = dict(previous)
-                    state.update(incoming)
-                    # 通知渠道由前端选择；"steam"/"none" 时不能再叠加这里发的桌面通知。
-                    if incoming.get("notify") in ("system", "steam", "none"):
-                        service.notify_mode = incoming["notify"]
-                    if incoming.get("volume") is None:
-                        state["volume"] = previous.get("volume")
-                    now = time.monotonic()
-                    state["position"], seeked = service.track_position(previous, state, now)
-                    service.state = state
-                    service.last_seen = now
-                    if seeked:
-                        GLib.idle_add(service.emit_seeked, int(state["position"] * 1000000))
-                    if state.get("active") and state.get("playbackStatus") == "Playing" and state.get("title"):
-                        track = (state.get("trackId"), state.get("title"), state.get("artist"))
-                        if track != service.last_notified_track:
-                            service.last_notified_track = track
-                            if service.notify_mode == "system":
-                                GLib.idle_add(service.notify_track, str(state["title"]), str(state.get("artist") or "未知歌手"), str(state.get("artUrl") or ""))
-                changed = []
-                if any(previous.get(key) != state.get(key) for key in ("active", "playbackStatus")):
-                    changed.append("PlaybackStatus")
-                if any(previous.get(key) != state.get(key) for key in ("active", "title", "artist", "album", "artUrl", "trackId", "duration", "lyrics")):
-                    changed.append("Metadata")
-                if previous.get("active") != state.get("active"):
-                    changed.extend(("CanPlay", "CanPause", "CanControl"))
-                if any(previous.get(key) != state.get(key) for key in ("active", "canGoNext")):
-                    changed.append("CanGoNext")
-                if any(previous.get(key) != state.get(key) for key in ("active", "canGoPrevious")):
-                    changed.append("CanGoPrevious")
-                if any(previous.get(key) != state.get(key) for key in ("active", "canSeek")):
-                    changed.append("CanSeek")
-                if previous.get("volume") != state.get("volume"):
-                    changed.append("Volume")
-                for property_name, state_key in (("LoopStatus", "loopStatus"), ("Shuffle", "shuffle"), ("Rate", "rate")):
-                    if previous.get(state_key) != state.get(state_key):
-                        changed.append(property_name)
-                if state.get("active"):
-                    changed.append("Position")
-                if changed:
-                    GLib.idle_add(service.emit_changed, changed)
-                self.reply(200, {})
-
-        return Handler
+        return make_http_handler(self, BaseHTTPRequestHandler, CLIENT_GONE_ERRORS, json, time, GLib)
 
     def notify_track(self, title, artist, art_url=""):
-        self.notification_serial += 1
-        serial = self.notification_serial
-        if art_url in self.cover_files:
-            self.cover_files[art_url] = self.cover_files.pop(art_url)
-            return self.send_notification(title, artist, self.cover_files[art_url])
-        if art_url.startswith(("https://", "http://")):
-            threading.Thread(target=self.load_notification_cover, args=(serial, title, artist, art_url), daemon=True).start()
-            return False
-        return self.send_notification(title, artist)
+        return notify_track_impl(self, title, artist, art_url, cover_extension, GLib)
 
     def load_notification_cover(self, serial, title, artist, art_url):
-        data = None
-        try:
-            request = Request(art_url, headers={"User-Agent": "NEMusicOnSteam", "Referer": "https://music.163.com/"})
-            with urlopen(request, timeout=3) as response:
-                limit = 4 * 1024 * 1024
-                content = response.read(limit + 1)
-                if len(content) <= limit and cover_extension(content):
-                    data = content
-                else:
-                    print(f"[NEMusic] Notification cover rejected: type={response.headers.get_content_type()}, bytes={len(content)}", file=sys.stderr, flush=True)
-        except (OSError, ValueError, HTTPException) as error:
-            print(f"[NEMusic] Notification cover unavailable: {error}", file=sys.stderr, flush=True)
-        GLib.idle_add(self.finish_notification_cover, serial, title, artist, art_url, data)
+        return load_notification_cover_impl(self, serial, title, artist, art_url, cover_extension, GLib, urlopen)
 
     def finish_notification_cover(self, serial, title, artist, art_url, data):
-        if serial != self.notification_serial:
-            return False
-        icon = "audio-x-generic"
-        extension = cover_extension(data) if data else None
-        if extension:
-            try:
-                path = os.path.join(self.cover_directory.name, hashlib.sha256(art_url.encode()).hexdigest() + extension)
-                with open(path, "wb") as cover_file:
-                    cover_file.write(data)
-                self.cover_files[art_url] = path
-                while len(self.cover_files) > 8:
-                    oldest = next(iter(self.cover_files))
-                    os.unlink(self.cover_files.pop(oldest))
-                icon = path
-            except OSError as error:
-                print(f"[NEMusic] Notification cover cache failed: {error}", file=sys.stderr, flush=True)
-        return self.send_notification(title, artist, icon)
+        return finish_notification_cover_impl(self, serial, title, artist, art_url, data, cover_extension, GLib)
 
     def send_notification(self, title, artist, icon="audio-x-generic"):
-        try:
-            hints = {"suppress-sound": GLib.Variant("b", True)}
-            if os.path.isabs(icon):
-                hints["image-path"] = GLib.Variant("s", icon)
-                # 通知服务在宿主上，不能假定它能打开 Steam 容器内的缓存路径。
-                # 按桌面通知协议传像素，也避免通知服务不支持 WebP 等缓存格式。
-                if GdkPixbuf is not None:
-                    try:
-                        image = GdkPixbuf.Pixbuf.new_from_file_at_scale(icon, 256, 256, True)
-                        hints["image-data"] = GLib.Variant("(iiibiiay)", (
-                            image.get_width(), image.get_height(), image.get_rowstride(),
-                            image.get_has_alpha(), image.get_bits_per_sample(), image.get_n_channels(),
-                            image.get_pixels(),
-                        ))
-                    except (GLib.Error, OSError, ValueError) as error:
-                        print(f"[NEMusic] Notification cover decode failed: {error}", file=sys.stderr, flush=True)
-            self.connection.call(
-                "org.freedesktop.Notifications",
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-                "Notify",
-                GLib.Variant("(susssasa{sv}i)", (
-                    "网易云音乐 (Steam)", 0, icon, title, html.escape(artist),
-                    [], hints, 5000,
-                )),
-                GLib.VariantType.new("(u)"),
-                Gio.DBusCallFlags.NONE,
-                5000,
-                None,
-                self.on_notification_sent,
-                None,
-            )
-        except GLib.Error as error:
-            print(f"[NEMusic] Notification failed: {error}", file=sys.stderr, flush=True)
-        return False
+        return send_notification_impl(self, title, artist, icon, GLib, GdkPixbuf, Gio)
 
     def on_notification_sent(self, connection, result, _user_data):
-        try:
-            connection.call_finish(result)
-        except GLib.Error as error:
-            print(f"[NEMusic] Notification failed: {error}", file=sys.stderr, flush=True)
+        return on_notification_sent_impl(self, connection, result, _user_data, GLib)
 
     def queue(self, command):
         with self.command_ready:
@@ -530,121 +278,20 @@ class MprisService:
         return False
 
     def download_snapshot(self):
-        with self.lock:
-            if self.download is None:
-                return {"active": False, "received": 0, "total": 0, "filename": "", "path": "", "error": ""}
-            return dict(self.download)
+        return download_snapshot_impl(self)
 
     def start_download(self, url, filename, directory, declared, meta=None):
-        meta = meta if isinstance(meta, dict) else {}
-        cover = str(meta.get("cover") or "")
-        if cover:
-            # 封面由本进程下载，所以要和音频一样经过 SSRF 校验。
-            validate_download_url(cover)
-        validate_download_url(url)
-        destination = download_directory(directory)
-        try:
-            os.makedirs(destination, exist_ok=True)
-        except OSError as error:
-            raise ValueError(f"下载目录不可用: {error}")
-        if not os.path.isdir(destination) or not os.access(destination, os.W_OK):
-            raise ValueError(f"下载目录不可用: {destination}")
-        song_id = meta.get("songId")
-        quality = meta.get("quality")
-        key = f"{song_id}:{quality}" if isinstance(song_id, int) and song_id > 0 and isinstance(quality, int) else ""
-        with self.lock:
-            if self.download is not None and self.download.get("active"):
-                return None
-            job = {"active": True, "received": 0, "total": 0, "filename": "", "path": "", "error": ""}
-            job["id"] = str(meta.get("jobId") or "")[:128]
-            job["cancelled"] = False
-            if key and meta.get("skipDuplicates") is True:
-                existing = recorded_download(destination, key)
-                if existing:
-                    job.update(active=False, skipped=True, path=existing, filename=os.path.basename(existing))
-                    self.download = job
-                    return job
-            self.download = job
-            self.last_seen = time.monotonic()
-        tags = {key: str(meta.get(key) or "") for key in ("title", "artist", "album")}
-        tags["cover"] = cover
-        tags["notify"] = str(meta.get("notify") or "system")
-        tags["recordKey"] = key
-        worker = threading.Thread(target=self.run_download, args=(job, str(url), destination, str(filename or ""), declared, tags), daemon=True)
-        worker.start()
-        return job
+        return start_download_impl(self, url, filename, directory, declared, meta, validate_download_url, download_directory, recorded_download)
 
     def cancel_download(self, identifier):
-        with self.lock:
-            job = self.download
-            if not job or not job.get("active") or not identifier or identifier != job.get("id"):
-                return False
-            job["cancelled"] = True
-            return True
+        return cancel_download_impl(self, identifier)
 
     def run_download(self, job, url, destination, filename, declared, meta=None):
-        meta = meta if isinstance(meta, dict) else {}
-        # 早于 notify 字段的前端一直是发桌面通知的。
-        notify_system = str(meta.get("notify") or "system") == "system"
-        path = None
-        try:
-            request = Request(url, headers=audio_headers(url))
-            with urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
-                declared_total = int(response.headers.get("Content-Length") or 0)
-                if declared_total > MAX_DOWNLOAD_BYTES:
-                    raise ValueError("音频文件超过大小上限")
-                chunk = response.read(DOWNLOAD_CHUNK)
-                if not chunk:
-                    raise ValueError("音频响应为空")
-                extension = audio_extension(chunk, declared)
-                if extension is None:
-                    raise ValueError("无法识别的音频格式")
-                handle, path = open_unique(destination, sanitize_filename(filename, ""), extension)
-                received = 0
-                with handle:
-                    while chunk:
-                        if job.get("cancelled"):
-                            raise InterruptedError("下载已取消")
-                        handle.write(chunk)
-                        received += len(chunk)
-                        if received > MAX_DOWNLOAD_BYTES:
-                            raise ValueError("音频文件超过大小上限")
-                        with self.lock:
-                            job["received"] = received
-                            job["total"] = max(declared_total, received)
-                            self.last_seen = time.monotonic()
-                        chunk = response.read(DOWNLOAD_CHUNK)
-                if job.get("cancelled"):
-                    raise InterruptedError("下载已取消")
-                if declared_total > 0 and received != declared_total:
-                    raise ValueError(f"音频下载不完整：预期 {declared_total} 字节，实际收到 {received} 字节")
-                with self.lock:
-                    job["filename"] = os.path.basename(path)
-                    job["path"] = path
-                    job["total"] = received
-                tag_audio(path, extension, meta.get("title") or "", meta.get("artist") or "", meta.get("album") or "", meta.get("cover") or "")
-                if job.get("cancelled"):
-                    raise InterruptedError("下载已取消")
-                if meta.get("recordKey"):
-                    recorded_download(destination, meta["recordKey"], path)
-                if notify_system:
-                    GLib.idle_add(self.send_notification, "下载完成", f"{os.path.basename(path)} 已保存到 {os.path.dirname(path)}", "folder-download")
-        except (OSError, ValueError, HTTPException) as error:
-            if path is not None:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-            failure = str(error) or error.__class__.__name__
-            with self.lock:
-                job["error"] = "" if job.get("cancelled") else failure
-                job["path"] = ""
-            if notify_system and not job.get("cancelled"):
-                GLib.idle_add(self.send_notification, "下载失败", failure, "dialog-error")
-        finally:
-            with self.lock:
-                job["active"] = False
-                self.last_seen = time.monotonic()
+        return run_download_impl(
+            self, job, url, destination, filename, declared, meta, audio_headers, GLib, urlopen,
+            DOWNLOAD_TIMEOUT, DOWNLOAD_CHUNK, MAX_DOWNLOAD_BYTES, audio_extension,
+            open_unique, sanitize_filename, tag_audio, recorded_download,
+        )
 
     def check_idle(self):
         self.recognition.expire()

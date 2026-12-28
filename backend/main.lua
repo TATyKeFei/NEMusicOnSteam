@@ -127,6 +127,9 @@ local helpers = {
         interpreter = python_interpreter,
         assets = {
             { "backend/mpris_helper.py", "helper.py", "helper" },
+            { "backend/mpris_http.py", "mpris_http.py", "mpris-http" },
+            { "backend/mpris_notifications.py", "mpris_notifications.py", "mpris-notifications" },
+            { "backend/mpris_downloads.py", "mpris_downloads.py", "mpris-downloads" },
             { "backend/recognition.py", "recognition.py", "recognition" },
             { "backend/audio_source.py", "audio_source.py", "audio-source" },
             { "backend/download_files.py", "download_files.py", "download-files" },
