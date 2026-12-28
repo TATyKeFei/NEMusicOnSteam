@@ -23,6 +23,8 @@ type Bridge = {
   serverRoomId: string;
   pending: string | null;
   snapshot(): TogetherSnapshot;
+  setEnabled(enabled: boolean): void;
+  join(code: string): void;
   leave(): void;
   tick(): Promise<void>;
   pullRemoteCommands(): void;
@@ -42,6 +44,10 @@ function setup(options: { firstState?: Promise<unknown>; remote?: Record<string,
     IDENTITY_IDLE: {},
     PLAYER_TARGET_MISSING: "missing",
     TOGETHER_STATE_SCRIPT: "state",
+    TOGETHER_IDENTITY_APPLY_SCRIPT: () => "identity",
+    normalizeIdentity: () => ({}),
+    parseTogetherCode: (roomId: string) => ({ roomId, inviterId: "20002" }),
+    TOGETHER_JOIN_SCRIPT: () => "join",
     TOGETHER_LEAVE_SCRIPT: "leave",
     TOGETHER_CLEAR_SCRIPT: "clear",
     TOGETHER_RESTORE_SCRIPT: "restore",
@@ -78,6 +84,26 @@ function setup(options: { firstState?: Promise<unknown>; remote?: Record<string,
 }
 
 describe("一起听退房生命周期", () => {
+  it("停用后丢弃上一轮进房确认返回的房间状态", async () => {
+    let release!: (value: TogetherState) => void;
+    const firstState = new Promise<TogetherState>(resolve => { release = resolve; });
+    const { bridge, evaluations, page } = setup({ firstState });
+    bridge.state = { ...page, inRoom: false, roomId: "", status: "alone", members: [], chatRoomId: "", creatorId: "" };
+    bridge.serverInRoom = false;
+    bridge.serverRoomId = "";
+    bridge.lastInRoom = false;
+    bridge.join(page.roomId);
+    await flush();
+    assert.ok(evaluations.includes("join"));
+    assert.ok(evaluations.includes("state"));
+    bridge.setEnabled(false);
+    assert.equal(bridge.snapshot().inRoom, false);
+    release(page);
+    await flush();
+    assert.equal(bridge.snapshot().inRoom, false);
+    assert.equal(bridge.snapshot().roomId, "");
+  });
+
   it("退出请求失败时立即把错误回报给播放栏菜单", async () => {
     const { bridge, evaluations } = setup({ leaveResult: { ok: false, error: "网易云拒绝退出" } });
     bridge.leave();

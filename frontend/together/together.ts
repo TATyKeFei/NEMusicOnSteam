@@ -609,6 +609,7 @@ export class TogetherBridge {
     const action = this.pending;
     try {
       if (action === "start" || action === "join" || !this.identityApplied) await this.ensureIdentity(generation);
+      if (generation !== this.generation) return;
       let result: unknown;
       if (action == null) {
         result = await evaluateInPlayer(TOGETHER_STATE_SCRIPT);
@@ -643,6 +644,7 @@ export class TogetherBridge {
         await this.ensureButton(generation);
         // 按钮那边只能记下「想建房 / 退房 / 加房」，执行还是得走这里——身份补丁必须在建房前打好，
         // 加入也要过一次同样的 tick 通道。按钮把房间码拼成 "join:<code>" 摞在 action 上。
+        if (generation !== this.generation) return;
         const act = this.state.action;
         if (act === "start" || act === "leave" || act.startsWith("join:")) {
           this.queued = act;
@@ -652,8 +654,9 @@ export class TogetherBridge {
         if (response?.ok) {
           this.joinRetries = 0;
           // 建房/退房/进房的结果要等页面自己跑完 saga，所以再读一次状态当作确认。
-          this.state = (await evaluateInPlayer(TOGETHER_STATE_SCRIPT)) as TogetherState;
+          const confirmed = await evaluateInPlayer(TOGETHER_STATE_SCRIPT) as TogetherState;
           if (generation !== this.generation) return;
+          this.state = confirmed;
           if (action === "start") this.status = "已请求建房";
           else if (action === "join") this.status = "已加入房间";
           else {
