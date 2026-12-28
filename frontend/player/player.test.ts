@@ -1,3 +1,6 @@
+import { PlayerViewport } from "./player-viewport.ts";
+import { SessionRecovery } from "./session-recovery.ts";
+import { EXTERNAL_MUTE_SCRIPT } from "../playback/external-audio-player.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -8,10 +11,9 @@ import type { SteamSettingsStatus } from "./player.ts";
 import { LIBRARY_ENTRY_FALLBACK_CLASSES } from "../widget/library.ts";
 import { NAV_SELECTED_CLASS } from "../widget/nav.ts";
 import type { Bounds } from "../widget/layout.ts";
-import { sameBounds } from "../widget/layout.ts";
 import { isPlayerDocument, PLAYER_URL } from "../constants.ts";
 import { browserId, type BrowserView, type BrowserViewCreateOptions, type SteamPopup, type SteamWindow } from "./steam.ts";
-import { PLAYER_READY_SCRIPT, playerRecoveryScript, PLAYER_RECOVERY_CHECKPOINT_SCRIPT, PLAYER_RECOVERY_CLEAR_SCRIPT, playerRestoreScript, type PlayerRecoverySnapshot } from "./player-recovery-player.ts";
+import { PLAYER_READY_SCRIPT, PLAYER_RECOVERY_CHECKPOINT_SCRIPT, type PlayerRecoverySnapshot } from "./player-recovery-player.ts";
 import { ViewBridges } from "./view-bridges.ts";
 import { notificationModeFor } from "../settings/settings.ts";
 import { GameProfileSession } from "../playback/game-profile.ts";
@@ -36,16 +38,12 @@ const source = stripTypeScriptTypes(
 type Controller = {
   mode: string;
   status: string;
-  view: BrowserView | null;
-  owner: SteamWindow | null;
+  viewport: PlayerViewport;
   loaded: boolean;
   booted: boolean;
   pendingOpen: boolean;
   viewCreation: Promise<void> | null;
-  desktopFullscreen: boolean;
-  windowFullscreen: boolean;
   ensureView(win: SteamWindow, popup: SteamPopup | null): void;
-  setFullscreen(active: boolean, fillWindow?: boolean): void;
   render(): unknown;
   tick(): void;
   onVisibilityChange(): void;
@@ -63,7 +61,7 @@ type Controller = {
   compatibility: { capabilities: PlayerCapabilities | null; status: string };
 };
 
-function setup(options: { desktopSupported?: boolean; failToggle?: boolean; playbackBackend?: string; keepAliveWhenCollapsed?: boolean; ready?: () => Promise<boolean>; retire?: (destroyNative?: () => void) => Promise<PlayerRecoverySnapshot | null>; steamSettings?: SteamSettingsStatus; saved?: PlayerRecoverySnapshot; restoreSession?: boolean; resumeOnRestore?: boolean; checkpoint?: PlayerRecoverySnapshot; capabilities?: () => PlayerCapabilities | null } = {}) {
+function setup(options: { desktopSupported?: boolean; failToggle?: boolean; playbackBackend?: string; keepAliveWhenCollapsed?: boolean; ready?: () => Promise<boolean>; retire?: (destroyNative?: () => void) => Promise<PlayerRecoverySnapshot | null>; steamSettings?: SteamSettingsStatus; saved?: PlayerRecoverySnapshot; restoreSession?: boolean; resumeOnRestore?: boolean; checkpoint?: PlayerRecoverySnapshot; capabilities?: () => PlayerCapabilities | null | Promise<PlayerCapabilities | null> } = {}) {
   const models: ChromeModel[] = [];
   const toggles: boolean[] = [];
   const created: { view: BrowserView; options: BrowserViewCreateOptions; bounds: Bounds[]; visible: boolean[]; callbacks: Map<string, (...args: unknown[]) => void> }[] = [];
@@ -117,6 +115,7 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     async whenStopped() {}
   }
   const ControllerClass = runInNewContext(`${source}; PlayerController`, {
+    PlayerViewport, SessionRecovery,
     PlaybackCoordinator,
     settingsEffectsFor,
     PlayerWindowEvents,
@@ -160,7 +159,6 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     readSession: () => options.saved ?? null,
     notificationModeFor,
     clearSession() {},
-    EXTERNAL_MUTE_SCRIPT: "mpv-mute",
     RecognitionBridge: FakeBridge,
     QualityBridge: FakeBridge,
     TogetherBridge: FakeBridge,
@@ -175,7 +173,6 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
     browserStorage: () => null,
     findModule: () => null,
     browserId,
-    sameBounds,
     BROWSER_VIEW_STACK_TOP: 1,
     PLAYER_URL,
     PLAYER_USER_AGENT: "Steam",
@@ -193,16 +190,13 @@ function setup(options: { desktopSupported?: boolean; failToggle?: boolean; play
       if (expression === PLAYER_READY_SCRIPT) return options.ready ? options.ready() : true;
       if (expression === CAPABILITIES_SCRIPT) return options.capabilities?.() ?? null;
       if (expression === PLAYER_RECOVERY_CHECKPOINT_SCRIPT) return options.checkpoint ?? null;
-      return expression.includes("const snapshot =") || expression === "mpv-mute" ? true : null;
+      return expression.includes("const snapshot =") || expression === EXTERNAL_MUTE_SCRIPT ? true : null;
     },
     appearanceScript,
     releasePlayerSession() { sessionReleases++; },
     preparePlayerTarget: async () => {},
-    playerRecoveryScript,
     PLAYER_READY_SCRIPT,
     PLAYER_RECOVERY_CHECKPOINT_SCRIPT,
-    PLAYER_RECOVERY_CLEAR_SCRIPT,
-    playerRestoreScript,
     retirePlayerTargets: options.retire ?? (async () => null),
     window: { setInterval: () => 1, clearInterval() {} },
     console: { warn() {}, error() {} },
@@ -256,7 +250,7 @@ describe("song panel player access", () => {
   it("reads and controls each active backend without MPRIS", async () => {
     for (const backend of ["web", "mpv", "mpd"]) {
       const runtime = setup({ playbackBackend: backend });
-      runtime.player.view = {} as BrowserView; runtime.player.loaded = true;
+      runtime.player.viewport.view = {} as BrowserView; runtime.player.loaded = true;
       runtime.setWebState({ active: true, trackId: "web", position: 30 } as TrackState);
       assert.equal((await runtime.player.readPlaybackState())?.trackId, backend);
       assert.equal(await runtime.player.controlPlayback({ action: "next" }), true);
@@ -275,7 +269,7 @@ describe("song panel player access", () => {
   });
 
   it("rejects a seek from a previous track and passes the guard into the webpage", async () => {
-    const runtime = setup(); runtime.player.view = {} as BrowserView; runtime.player.loaded = true;
+    const runtime = setup(); runtime.player.viewport.view = {} as BrowserView; runtime.player.loaded = true;
     runtime.setWebState({ active: true, trackId: "123" } as TrackState);
     const command = { action: "setposition", value: 20_000_000 };
     assert.equal(await runtime.player.controlPlayback(command, "old"), false);
@@ -286,11 +280,11 @@ describe("song panel player access", () => {
 
   it("discards state if the view or backend changes while awaiting a read", async () => {
     for (const change of ["view", "backend"]) {
-      const runtime = setup(); runtime.player.view = {} as BrowserView; runtime.player.loaded = true;
+      const runtime = setup(); runtime.player.viewport.view = {} as BrowserView; runtime.player.loaded = true;
       let resolve!: (state: TrackState) => void;
       runtime.setStateReader(() => new Promise(done => { resolve = done; }));
       const pending = runtime.player.readPlaybackState();
-      if (change === "view") runtime.player.view = {} as BrowserView;
+      if (change === "view") runtime.player.viewport.view = {} as BrowserView;
       else runtime.player.settings.playbackBackend = "mpv";
       resolve({ trackId: "123" } as TrackState);
       assert.equal(await pending, null);
@@ -298,7 +292,7 @@ describe("song panel player access", () => {
   });
 
   it("parses translated lyrics returned by the player page", async () => {
-    const runtime = setup(); runtime.player.view = {} as BrowserView; runtime.player.loaded = true;
+    const runtime = setup(); runtime.player.viewport.view = {} as BrowserView; runtime.player.loaded = true;
     const lyrics = await runtime.player.readSongLyrics("123");
     assert.deepEqual(lyrics?.lines, [{ at: 1, text: "Hello", translation: "你好" }]);
     assert.equal(lyrics?.text, "Hello");
@@ -309,7 +303,7 @@ describe("web compatibility recovery", () => {
   it("waits for confirmation before disabling a changed feature and re-enables it after recovery", async () => {
     let capabilities: PlayerCapabilities = { playback: true, queue: true, quality: true, together: true, download: true };
     const runtime = setup({ capabilities: () => capabilities });
-    runtime.player.loaded = true; runtime.player.view = {} as BrowserView;
+    runtime.player.loaded = true; runtime.player.viewport.view = {} as BrowserView;
     await runtime.player.checkCompatibility(true);
     assert.equal(runtime.player.compatibility.capabilities?.quality, true);
     capabilities = { ...capabilities, quality: false };
@@ -327,7 +321,7 @@ describe("web compatibility recovery", () => {
   });
   it("reports unavailable page state without marking every feature incompatible", async () => {
     const runtime = setup({ capabilities: () => null });
-    runtime.player.loaded = true; runtime.player.view = {} as BrowserView;
+    runtime.player.loaded = true; runtime.player.viewport.view = {} as BrowserView;
     await runtime.player.checkCompatibility(true);
     assert.equal(runtime.player.compatibility.capabilities, null);
     assert.match(runtime.player.compatibility.status, /尚未就绪/);
@@ -339,8 +333,8 @@ describe("player fullscreen modes", () => {
   it("fills the Steam window without calling desktop fullscreen", () => {
     const runtime = setup();
     runtime.request(true, true);
-    assert.equal(runtime.player.windowFullscreen, true);
-    assert.equal(runtime.player.desktopFullscreen, false);
+    assert.equal(runtime.player.viewport.windowFullscreen, true);
+    assert.equal(runtime.player.viewport.desktopFullscreen, false);
     assert.equal(runtime.models.at(-1)?.fullscreen, true);
     assert.deepEqual(runtime.toggles, []);
     runtime.request(false, false);
@@ -351,8 +345,8 @@ describe("player fullscreen modes", () => {
   it("retains desktop fullscreen for ordinary clicks", () => {
     const runtime = setup();
     runtime.request(true, false);
-    assert.equal(runtime.player.desktopFullscreen, true);
-    assert.equal(runtime.player.windowFullscreen, false);
+    assert.equal(runtime.player.viewport.desktopFullscreen, true);
+    assert.equal(runtime.player.viewport.windowFullscreen, false);
     assert.equal(runtime.models.at(-1)?.fullscreen, true);
     runtime.request(false, false);
     assert.deepEqual(runtime.toggles, [true, false]);
@@ -362,7 +356,7 @@ describe("player fullscreen modes", () => {
   it("supports window fill without a desktop fullscreen API", () => {
     const runtime = setup({ desktopSupported: false });
     runtime.request(true, true);
-    assert.equal(runtime.player.windowFullscreen, true);
+    assert.equal(runtime.player.viewport.windowFullscreen, true);
     assert.equal(runtime.models.at(-1)?.fullscreen, true);
   });
 
@@ -371,16 +365,16 @@ describe("player fullscreen modes", () => {
     runtime.request(true, false);
     runtime.request(true, true);
     assert.deepEqual(runtime.toggles, [true, false]);
-    assert.equal(runtime.player.desktopFullscreen, false);
-    assert.equal(runtime.player.windowFullscreen, true);
+    assert.equal(runtime.player.viewport.desktopFullscreen, false);
+    assert.equal(runtime.player.viewport.windowFullscreen, true);
   });
 
   it("clears window fill when closing the player", () => {
     const runtime = setup();
     runtime.request(true, true);
     runtime.player.close();
-    assert.equal(runtime.player.windowFullscreen, false);
-    assert.equal(runtime.player.desktopFullscreen, false);
+    assert.equal(runtime.player.viewport.windowFullscreen, false);
+    assert.equal(runtime.player.viewport.desktopFullscreen, false);
     assert.deepEqual(runtime.toggles, []);
     assert.equal(runtime.models.at(-1)?.fullscreen, false);
   });
@@ -390,15 +384,15 @@ describe("player fullscreen modes", () => {
     runtime.request(true, false);
     runtime.player.shutdown();
     assert.deepEqual(runtime.toggles, [true, false]);
-    assert.equal(runtime.player.desktopFullscreen, false);
+    assert.equal(runtime.player.viewport.desktopFullscreen, false);
   });
 
   it("does not hide the Steam header if desktop fullscreen fails", () => {
     const runtime = setup({ failToggle: true });
     runtime.request(true, false);
     runtime.player.render();
-    assert.equal(runtime.player.desktopFullscreen, false);
-    assert.equal(runtime.player.windowFullscreen, false);
+    assert.equal(runtime.player.viewport.desktopFullscreen, false);
+    assert.equal(runtime.player.viewport.windowFullscreen, false);
     assert.equal(runtime.models.at(-1)?.fullscreen, false);
   });
 });
@@ -459,6 +453,56 @@ describe("library menu actions", () => {
 });
 
 describe("player view reuse after Big Picture", () => {
+  it("discards state reads and compatibility checks from before a same-view reload", async () => {
+    let release!: (value: PlayerCapabilities | null) => void;
+    const old = new Promise<PlayerCapabilities | null>(resolve => { release = resolve; });
+    const capabilities = { playback: true, queue: true, quality: true, download: true, together: true };
+    let checks = 0;
+    const runtime = setup({ capabilities: () => ++checks === 1 ? old : capabilities });
+    runtime.setPopup(runtime.createPopup(7));
+    runtime.player.open();
+    await runtime.settle();
+    const finish = runtime.created[0].callbacks.get("finished-request")!;
+    finish(PLAYER_URL);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const firstCheck = runtime.player.checkCompatibility(true);
+    runtime.setStateReader(async () => { await old; return { trackId: "old" } as TrackState; });
+    const firstRead = runtime.player.readPlaybackState();
+    runtime.player.reload();
+    finish(PLAYER_URL);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await runtime.player.checkCompatibility(true);
+    assert.equal(checks, 2);
+    release(null);
+    await firstCheck;
+    assert.equal(await firstRead, null);
+    assert.equal(runtime.player.compatibility.capabilities?.playback, true);
+    assert.match(runtime.player.compatibility.status, /通过/);
+  });
+
+  it("ignores a late readiness failure after a successful reload of the same view", async () => {
+    let resolveFirst!: (value: boolean) => void;
+    const first = new Promise<boolean>(resolve => { resolveFirst = resolve; });
+    let checks = 0;
+    const runtime = setup({ ready: () => ++checks === 1 ? first : Promise.resolve(true) });
+    runtime.setPopup(runtime.createPopup(7));
+    runtime.player.open();
+    await runtime.settle();
+    const finish = runtime.created[0].callbacks.get("finished-request")!;
+    finish(PLAYER_URL);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    runtime.player.reload();
+    finish(PLAYER_URL);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(checks, 2);
+    assert.equal(runtime.player.loaded, true);
+    assert.deepEqual(runtime.loadedUrls, [PLAYER_URL]);
+    resolveFirst(false);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(runtime.loadedUrls.length, 1);
+    assert.equal(runtime.player.loaded, true);
+  });
+
   it("does not restore or inject UI settings until the actual webpage is ready", async () => {
     let ready!: (value: boolean) => void;
     const snapshot: PlayerRecoverySnapshot = { href: PLAYER_URL, current: { resourceId: "123" }, queue: [], position: 82, playing: true, volume: 0.4, mode: "playCycle" };
@@ -519,7 +563,7 @@ describe("player view reuse after Big Picture", () => {
 
     runtime.setPopup(null);
     runtime.player.tick();
-    assert.equal(runtime.player.view, record.view);
+    assert.equal(runtime.player.viewport.view, record.view);
     assert.equal(runtime.player.loaded, true);
 
     const restored = runtime.createPopup(7);
@@ -529,8 +573,8 @@ describe("player view reuse after Big Picture", () => {
 
     assert.equal(runtime.created.length, 1);
     assert.equal(runtime.destroyed.length, 0);
-    assert.equal(runtime.player.view, record.view);
-    assert.equal(runtime.player.owner, restored.window);
+    assert.equal(runtime.player.viewport.view, record.view);
+    assert.equal(runtime.player.viewport.owner, restored.window);
     assert.equal(runtime.player.loaded, true);
     assert.equal(runtime.player.status, status);
     assert.equal(runtime.sessionReleases(), sessionReleases);
@@ -712,8 +756,8 @@ describe("player view reuse after Big Picture", () => {
     runtime.player.open();
     assert.equal(runtime.created.length, 1);
     assert.equal(runtime.destroyed.length, 0);
-    assert.equal(runtime.player.view, record.view);
-    assert.equal(runtime.player.owner, restored.window);
+    assert.equal(runtime.player.viewport.view, record.view);
+    assert.equal(runtime.player.viewport.owner, restored.window);
     assert.equal(runtime.player.loaded, true);
   });
 
@@ -728,7 +772,7 @@ describe("player view reuse after Big Picture", () => {
     assert.equal(runtime.created.length, 2);
     assert.deepEqual(runtime.destroyed, [runtime.created[0].view]);
     assert.equal(runtime.created[1].options.parentPopupBrowserID, 8);
-    assert.equal(runtime.player.owner, replacement.window);
+    assert.equal(runtime.player.viewport.owner, replacement.window);
   });
 
   it("destroys the native view during retirement instead of waiting until target cleanup has finished", async () => {
@@ -749,7 +793,7 @@ describe("player view reuse after Big Picture", () => {
     await runtime.settle();
     assert.equal(runtime.created.length, 2);
     assert.deepEqual(runtime.destroyed, [previous]);
-    assert.equal(runtime.player.owner, replacement.window);
+    assert.equal(runtime.player.viewport.owner, replacement.window);
   });
 
   it("ignores delayed close and load events from a replaced view", async () => {
@@ -768,7 +812,7 @@ describe("player view reuse after Big Picture", () => {
     previous.callbacks.get("load-error")?.(-1, PLAYER_URL, "old error");
     assert.equal(runtime.player.status, status);
     previous.callbacks.get("before-close")?.();
-    assert.equal(runtime.player.view, runtime.created[1].view);
+    assert.equal(runtime.player.viewport.view, runtime.created[1].view);
     assert.equal(runtime.player.mode, "expanded");
   });
 
@@ -778,7 +822,7 @@ describe("player view reuse after Big Picture", () => {
     runtime.player.open();
     await runtime.settle();
     runtime.player.close();
-    assert.equal(runtime.player.view, null);
+    assert.equal(runtime.player.viewport.view, null);
     runtime.player.open();
     await runtime.settle();
     assert.equal(runtime.created.length, 2);
@@ -846,14 +890,14 @@ describe("player view reuse after Big Picture", () => {
     runtime.setPopup(null);
     Object.defineProperty(original.window, "closed", { value: true });
     runtime.created[0].callbacks.get("before-close")?.();
-    assert.equal(runtime.player.view, null);
+    assert.equal(runtime.player.viewport.view, null);
     assert.equal(runtime.player.mode, "expanded");
     assert.equal(runtime.player.pendingOpen, true);
     runtime.setPopup(runtime.createPopup(8));
     runtime.player.tick();
     await runtime.settle();
     assert.equal(runtime.created.length, 2);
-    assert.ok(runtime.player.view);
+    assert.ok(runtime.player.viewport.view);
   });
 
   for (const backend of ["mpv", "mpd"]) it(`mutes the replacement before restoring playback with ${backend}`, async () => {
@@ -872,7 +916,7 @@ describe("player view reuse after Big Picture", () => {
     await runtime.settle();
     runtime.created[0].callbacks.get("finished-request")?.(runtime.created[0].options.strInitialURL);
     await new Promise<void>(resolve => setImmediate(resolve));
-    const muted = runtime.evaluations.indexOf("mpv-mute");
+    const muted = runtime.evaluations.indexOf(EXTERNAL_MUTE_SCRIPT);
     const restored = runtime.evaluations.findIndex(expression => expression.includes("const snapshot ="));
     assert.ok(muted >= 0 && muted < restored);
     assert.match(runtime.player.status, /已接回/);
@@ -883,7 +927,7 @@ describe("player view reuse after Big Picture", () => {
 describe("MPD backend switching", () => {
   it("keeps both external backends disabled in web mode even with mpv transitions saved", async () => {
     const runtime = setup();
-    runtime.player.view = {} as BrowserView;
+    runtime.player.viewport.view = {} as BrowserView;
     Object.assign(runtime.player.settings, { mpvTransitionMode: "auto", mpvCrossfade: "standard", preloadNext: true });
     runtime.player.applyPlaybackBackend();
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -892,7 +936,7 @@ describe("MPD backend switching", () => {
 
   it("does not enable a pending external backend after switching back to web", async () => {
     const runtime = setup({ playbackBackend: "mpd" });
-    runtime.player.view = {} as BrowserView;
+    runtime.player.viewport.view = {} as BrowserView;
     let release!: () => void;
     runtime.holdMpvStop(new Promise<void>(resolve => { release = resolve; }));
     runtime.player.applyPlaybackBackend();
@@ -906,7 +950,7 @@ describe("MPD backend switching", () => {
 
   it("waits for the previous backend to finish before enabling MPD", async () => {
     const runtime = setup({ playbackBackend: "mpd" });
-    runtime.player.view = {} as BrowserView;
+    runtime.player.viewport.view = {} as BrowserView;
     let release!: () => void;
     runtime.holdMpvStop(new Promise<void>(resolve => { release = resolve; }));
     runtime.player.applyPlaybackBackend();
@@ -918,7 +962,7 @@ describe("MPD backend switching", () => {
 
   it("does not start MPD if the player closes while the old backend stops", async () => {
     const runtime = setup({ playbackBackend: "mpd" });
-    runtime.player.view = {} as BrowserView;
+    runtime.player.viewport.view = {} as BrowserView;
     let release!: () => void;
     runtime.holdMpvStop(new Promise<void>(resolve => { release = resolve; }));
     runtime.player.applyPlaybackBackend();
