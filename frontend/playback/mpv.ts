@@ -1,3 +1,4 @@
+import { audioRuntime } from "./audio-runtime.ts";
 import { ffi } from "millennium";
 import { ExternalAudioBridge, type ExternalAudioOptions } from "./external-audio.ts";
 import type { PlaybackBackend } from "../settings/settings.ts";
@@ -7,7 +8,7 @@ export type PlaybackOptions = Omit<ExternalAudioOptions, "name" | "endpoint" | "
 
 export class MpvBridge extends ExternalAudioBridge {
   constructor(options: PlaybackOptions & { audioSettings?: () => { loudness: string; audioDevice: string } }) {
-    super({ ...options, name: "mpv", endpoint: getEndpoint, configuration: options.audioSettings });
+    super({ ...options, name: "mpv", endpoint: getEndpoint, configuration: options.audioSettings }, audioRuntime);
   }
 }
 

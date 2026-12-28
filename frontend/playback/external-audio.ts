@@ -1,15 +1,13 @@
 import * as audioScripts from "./external-audio-player.ts";
-import { listenPlaybackState, tryEvaluateInPlayer } from "../player/player-target.ts";
-import { SNAPSHOT_SCRIPT } from "../player/player-access.ts";
-import { downloadScript, type DownloadTrack, type DownloadSong } from "../download/download-player.ts";
-import { CROSSFADE_QUEUE_SCRIPT, crossfadeAdoptScript, crossfadeClockScript, type CrossfadeCandidate } from "./crossfade-player.ts";
+import type { AudioRuntime } from "./audio-runtime.ts";
+import type { DownloadTrack, DownloadSong } from "../download/download-player.ts";
+import { PreloadManager } from "./preload-manager.ts";
+import { TransportState } from "./transport-state.ts";
+import { VolumeSync } from "./volume-sync.ts";
 import type { CrossfadeMode, TransitionMode } from "../settings/settings.ts";
 import type { Command } from "../mpris/mpris-player.ts";
 import type { ExternalPlayback, TrackState } from "../mpris/mpris.ts";
 import { emptyExternalAudioState, normalizeExternalAudioState, type ExternalAudioPayload } from "./external-audio-state.ts";
-
-/** /analyze 的单曲特征：BPM、开头平均能量、Camelot 调性编号。 */
-export type AnalyzedTrack = { trackId: string; bpm: number | null; energy: number | null; key: string | null };
 
 const FAILURE_REASONS: Record<string, string> = {
   retry: "辅助进程启动失败，正在重试",
@@ -51,15 +49,6 @@ export type ExternalAudioOptions = {
   resolveNextTrack?: (quality: number, song: DownloadSong, signal?: AbortSignal) => Promise<DownloadTrack>;
 };
 
-// 切歌（MPRIS 的上一首/下一首、播完自动切歌）到新歌真的喂进 外部播放器 之间有一段窗口，
-// 窗口里 外部播放器 还是 Stopped、页面也可能正 Paused；这个标记让 loadFromWeb 一定要 autoplay、
-// 并让 sync 别把正在切歌的页面按住。用 tick 预算而不是布尔，否则一次没有生效的切歌
-// （原地重播、播放列表到底）会让它永久挂着，外部播放器 暂停之后页面又自己切歌把它带起来。
-const PENDING_AUTOPLAY_TICKS = 12;
-
-// 外部播放器 的 volume 是 0..100、网页 store 是 0..1，来回取整会有抖动，差一个百分点才算数。
-const VOLUME_EPSILON = 0.01;
-
 // 进度门槛要远大于 tick 间隔：两边都在走表，读数天然差着几十毫秒，太敏感会拿 seek 打架。
 // 用户拖进度条一次跳的都是好几秒，1.5 秒的门槛足够把拖动和正常漂移分开。
 const SEEK_EPSILON = 1.5;
@@ -81,24 +70,12 @@ export class ExternalAudioBridge implements ExternalPlayback {
   private state: TrackState = emptyExternalAudioState();
   private status = "尚未连接";
   private devices: { name: string; description: string }[] = [];
-  private preloadStatus = "等待播放";
-  private previousStatus: TrackState["playbackStatus"] = "Stopped";
-  private retriedPlayback = false;
-  /** 用户要求过 stop：粘性标志，挡掉 外部播放器 掉轨之后的自动重载和自动切歌。 */
-  private stopRequested = false;
-  /** 用户要求过 play：外部播放器 手里没歌时用来把它重新拉起来。 */
-  private playRequested = false;
-  private pauseRequested = false;
+  private readonly runtime: AudioRuntime;
+  private readonly preload: PreloadManager;
+  private transport = new TransportState();
+  private volume = new VolumeSync();
   private lastWebTrackId = "";
-  private pendingAutoplay = 0;
   private alternateTrack = false;
-  private transportEpoch = 0;
-  private preloadEpoch = 0;
-  private preloadKey = "";
-  private preloadDirty = false;
-  private preloadRequest: AbortController | null = null;
-  private prepareRevision = 0;
-  private queuedAlternate = false;
   private handoff: { from: string; to: string } | null = null;
   private lastHandoffId = "";
   private ignoreHandoffs = false;
@@ -107,17 +84,22 @@ export class ExternalAudioBridge implements ExternalPlayback {
   private readonly options: ExternalAudioOptions;
   private muteInstalled = false;
   private unsubscribePlayback: (() => void) | null = null;
-  private webVolume: number | null = null;
-  private volumeRevision = 0;
-  private pendingVolume: number | null = null;
-  private volumeUpdate: Promise<void> | null = null;
 
-  constructor(options: ExternalAudioOptions) {
+  constructor(options: ExternalAudioOptions, runtime: AudioRuntime) {
     this.options = options;
+    this.runtime = runtime;
+    this.preload = new PreloadManager({
+      options, queue: runtime.queue, snapshot: runtime.snapshot,
+      isCurrent: generation => this.isCurrent(generation),
+      request: (path, generation, body) => this.request(path, generation, body),
+      resolveLocal: (id, generation) => this.resolveLocal(id, generation),
+      localPayload: track => this.localPayload(track),
+      reload: (web, autoplay, generation) => this.loadFromWeb(web, autoplay, generation),
+    });
   }
 
   start(): void {
-    if (!/Linux/i.test(navigator.platform)) {
+    if (!this.runtime.isLinux()) {
       this.status = `仅 Linux 支持 ${this.options.name} 后端`;
     }
   }
@@ -130,19 +112,10 @@ export class ExternalAudioBridge implements ExternalPlayback {
       this.unsubscribePlayback?.();
       this.unsubscribePlayback = null;
       this.refreshPending = false;
-      this.webVolume = null;
-      this.volumeRevision++;
-      this.pendingVolume = null;
-      this.volumeUpdate = null;
-      this.clearPreload();
-      // 用户按停的意图要活到关后端这一刻：resume 得赶在清标志之前算出来，
-      // 否则 stop() 会以为页面该被接回去，凭空把用户停掉的歌放出来。
-      const resume = !this.stopRequested && this.state.playbackStatus !== "Paused";
-      this.stopRequested = false;
-      this.playRequested = false;
-      this.pauseRequested = false;
-      this.pendingAutoplay = 0;
-      window.clearInterval(this.timer);
+      this.volume = new VolumeSync();
+      const resume = this.transport.shouldResume(this.state.playbackStatus);
+      this.transport = new TransportState();
+      this.runtime.clearInterval(this.timer);
       this.timer = 0;
       this.requests?.abort();
       if (!this.stopping) {
@@ -155,21 +128,17 @@ export class ExternalAudioBridge implements ExternalPlayback {
       }
       return;
     }
-    this.stopRequested = false;
-    this.playRequested = false;
-    this.pauseRequested = false;
-    this.pendingAutoplay = 0;
-    if (!/Linux/i.test(navigator.platform)) {
+    if (!this.runtime.isLinux()) {
       this.status = `仅 Linux 支持 ${this.options.name} 后端`;
       return;
     }
     const start = (): void => {
       if (!this.enabled || generation !== this.generation) return;
       this.requests = new AbortController();
-      this.timer = window.setInterval((): void => void this.tick(), 500);
-      this.unsubscribePlayback = listenPlaybackState(state => {
+      this.timer = this.runtime.setInterval((): void => void this.tick(), 500);
+      this.unsubscribePlayback = this.runtime.listen(state => {
         if (state.trackId && state.trackId !== this.lastWebTrackId && this.isCurrent(generation)) this.requestRefresh();
-        if (!this.isCurrent(generation) || !this.updateWebVolume(state.volume)) return;
+        if (!this.isCurrent(generation) || !this.volume.observe(state.volume)) return;
         if (!this.endpoint || !this.token || !this.state.active || this.state.volume === null) return;
         void this.syncVolume(generation).catch(error => {
           if (this.isCurrent(generation)) console.warn(`[NEMusic] ${this.options.name} volume`, error);
@@ -200,32 +169,15 @@ export class ExternalAudioBridge implements ExternalPlayback {
   }
 
   audioDevices(): { name: string; description: string }[] { return this.devices.map(item => ({ ...item })); }
-  getPreloadStatus(): string { return this.preloadStatus; }
-
-  /**
-   * 让后端离线分析一批歌曲的开头（BPM/能量/调性），供歌单智能排序使用。
-   * 走独立的 /analyze 接口，不碰播放队列；后端不可用时抛错，由调用方提示。
-   */
-  async analyze(tracks: { trackId: string; url: string }[]): Promise<{ tracks: AnalyzedTrack[] }> {
-    const generation = this.generation;
-    if (!this.enabled || !(await this.connect(generation)) || !this.isCurrent(generation)) {
-      throw new Error(`${this.options.name} 后端未连接，无法分析歌曲`);
-    }
-    const response = await this.request("/analyze", generation, { tracks });
-    if (!this.isCurrent(generation)) throw new Error("连接已失效，请重试");
-    if (!response.ok) {
-      const payload = await response.json().catch(() => ({})) as { error?: string };
-      throw new Error(payload.error || `分析失败：${response.status}`);
-    }
-    return await response.json() as { tracks: AnalyzedTrack[] };
-  }
+  getPreloadStatus(): string { return this.preload.description; }
 
   async command(command: Command): Promise<boolean> {
     const generation = this.generation;
     if (!this.isCurrent(generation)) return false;
     try {
-      const handled = await this.executeCommand(command, generation);
-      if (handled && this.isCurrent(generation)) {
+      const revision = this.transport.begin(command.action, this.state.playbackStatus);
+      const handled = await this.executeCommand(command, generation, revision);
+      if (handled && this.isCurrent(generation) && revision === this.transport.revision) {
         if (command.action === "pause") this.state.playbackStatus = "Paused";
         if (command.action === "play") this.state.playbackStatus = "Playing";
       }
@@ -236,27 +188,26 @@ export class ExternalAudioBridge implements ExternalPlayback {
     }
   }
 
-  private async executeCommand(command: Command, generation: number): Promise<boolean> {
+  private async executeCommand(command: Command, generation: number, revision: number, ended = false): Promise<boolean> {
     if (command.action === "rate" && this.options.supportsRate === false) return false;
-    if (["play", "pause", "playpause", "stop", "next", "previous", "seek", "setposition", "loop", "shuffle"].includes(command.action)) this.transportEpoch++;
     if (command.action === "next" || command.action === "previous") {
-      const autoplay = this.state.playbackStatus === "Playing" || this.pendingAutoplay > 0;
+      const autoplay = ended || this.state.playbackStatus === "Playing" || this.transport.awaitingTrack;
       this.handoff = null;
       this.ignoreHandoffs = true;
-      this.clearPreload();
+      this.preload.clear();
       if (this.usesPcm() && this.endpoint) {
         await this.request("/command", generation, { action: "pause" });
         if (!this.isCurrent(generation)) return false;
       }
-      await tryEvaluateInPlayer(audioScripts.allowWebActionScript(command.action));
+      await this.runtime.evaluate(audioScripts.allowWebActionScript(command.action));
       if (!this.isCurrent(generation)) return false;
       const handled = await this.options.commandWeb(command);
       if (!this.isCurrent(generation)) return false;
-      await tryEvaluateInPlayer(audioScripts.CLEAR_WEB_ACTION_SCRIPT);
+      await this.runtime.evaluate(audioScripts.CLEAR_WEB_ACTION_SCRIPT);
       if (!this.isCurrent(generation)) return false;
+      if (revision !== this.transport.revision) return handled;
       if (handled) {
-        if (autoplay) this.pendingAutoplay = PENDING_AUTOPLAY_TICKS;
-        this.stopRequested = false;
+        this.transport.switched(autoplay);
       } else {
         this.ignoreHandoffs = false;
         if (autoplay && this.usesPcm() && this.endpoint) {
@@ -267,8 +218,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
     }
     if (!this.endpoint || !this.token) return false;
     if (["seek", "setposition", "stop", "loop", "shuffle"].includes(command.action)) {
-      this.clearPreload();
-      this.retriedPlayback = false;
+      this.preload.clear();
       this.webClockPosition = null;
       this.webClockTarget = null;
     }
@@ -280,32 +230,9 @@ export class ExternalAudioBridge implements ExternalPlayback {
     }
     if (command.action === "volume") {
       if (!Number.isFinite(command.value)) return false;
-      this.updateWebVolume(Number(command.value));
+      this.volume.observe(Number(command.value));
       await this.syncVolume(generation);
       return this.isCurrent(generation);
-    }
-    // 外部播放器 的播放状态是权威，这些标志要在 /command 之前落好：请求失败时下个 tick 还会照着
-    // 它们重试，而播放类命令失败的唯一常见原因就是 外部播放器 手里已经没歌了。
-    if (command.action === "stop") {
-      this.stopRequested = true;
-      this.playRequested = false;
-      this.pauseRequested = false;
-      this.pendingAutoplay = 0;
-    } else if (command.action === "pause") {
-      this.playRequested = false;
-      this.pauseRequested = true;
-      this.pendingAutoplay = 0;
-    } else if (command.action === "play") {
-      this.stopRequested = false;
-      this.playRequested = true;
-      this.pauseRequested = false;
-    } else if (command.action === "playpause") {
-      if (this.state.playbackStatus === "Playing") { this.playRequested = false; this.pauseRequested = true; }
-      else {
-        this.stopRequested = false;
-        this.playRequested = true;
-        this.pauseRequested = false;
-      }
     }
     const backendCommand = command.action === "loop" && this.options.stopAfterTrack?.() ? { ...command, value: "None" } : command;
     const response = await this.request("/command", generation, backendCommand);
@@ -318,39 +245,16 @@ export class ExternalAudioBridge implements ExternalPlayback {
     return this.enabled && this.timer !== 0 && generation === this.generation;
   }
 
-  private updateWebVolume(value: number | null | undefined): boolean {
-    if (typeof value !== "number" || !Number.isFinite(value)) return false;
-    const volume = Math.max(0, Math.min(1, value));
-    if (this.webVolume === volume) return false;
-    this.webVolume = volume;
-    this.volumeRevision++;
-    return true;
-  }
-
-  private async syncVolume(generation: number): Promise<void> {
-    this.pendingVolume = this.webVolume;
-    if (this.volumeUpdate) return this.volumeUpdate;
-    const update = (async () => {
-      let sentVolume: number | null = null;
-      while (this.isCurrent(generation) && this.pendingVolume !== null) {
-        const volume = this.pendingVolume;
-        this.pendingVolume = null;
-        if (volume === sentVolume) continue;
-        const response = await this.request("/command", generation, { action: "volume", value: volume });
-        if (!this.isCurrent(generation)) return;
-        const payload = await response.json() as { handled?: boolean; error?: string };
-        if (!this.isCurrent(generation)) return;
-        if (!response.ok || !payload.handled) throw new Error(payload.error || `${this.options.name} 音量调整失败`);
-        sentVolume = volume;
-        this.state.volume = volume;
-      }
-    })();
-    this.volumeUpdate = update;
-    try {
-      await update;
-    } finally {
-      if (this.volumeUpdate === update) this.volumeUpdate = null;
-    }
+  private syncVolume(generation: number): Promise<void> {
+    return this.volume.sync(async volume => {
+      if (!this.isCurrent(generation)) return;
+      const response = await this.request("/command", generation, { action: "volume", value: volume });
+      if (!this.isCurrent(generation)) return;
+      const payload = await response.json() as { handled?: boolean; error?: string };
+      if (!this.isCurrent(generation)) return;
+      if (!response.ok || !payload.handled) throw new Error(payload.error || this.options.name + " 音量调整失败");
+      this.state.volume = volume;
+    });
   }
 
   private async connect(generation: number): Promise<boolean> {
@@ -378,7 +282,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
 
   private async request(path: string, generation: number, body?: unknown): Promise<Response> {
     if (!this.isCurrent(generation) || !this.endpoint || !this.token) throw new Error(`${this.options.name} 后端已关闭`);
-    return fetch(`${this.endpoint}${path}`, {
+    return this.runtime.fetch(`${this.endpoint}${path}`, {
       method: body == null ? "GET" : "POST",
       headers: { "X-NEMusic-Token": this.token!, ...(body == null ? {} : { "Content-Type": "application/json" }) },
       body: body == null ? undefined : JSON.stringify(body),
@@ -397,6 +301,123 @@ export class ExternalAudioBridge implements ExternalPlayback {
     void this.tick();
   }
 
+  private async pollWebControls(generation: number): Promise<void> {
+    const actions = await this.runtime.evaluate(audioScripts.EXTERNAL_CONTROL_POLL_SCRIPT);
+    if (!this.isCurrent(generation)) return;
+    if ((actions as { installed?: boolean } | null)?.installed !== true) {
+      await this.runtime.evaluate(audioScripts.EXTERNAL_CONTROL_INSTALL_SCRIPT);
+      if (!this.isCurrent(generation)) return;
+    }
+    const queued = Array.isArray(actions) ? actions : (actions as { actions?: unknown } | null)?.actions;
+    if (Array.isArray(queued)) {
+      for (const action of queued) {
+        if (action === "next" || action === "previous" || action === "playpause") {
+          await this.command({ action });
+          if (!this.isCurrent(generation)) return;
+        }
+      }
+    }
+    // 先静音再读快照：新一首歌的游离 audio 可能这一 tick 才被 Howler 拿出来。
+    const muted = this.muteInstalled ? await this.runtime.evaluate(audioScripts.EXTERNAL_MUTE_POLL_SCRIPT) : false;
+    if (!this.isCurrent(generation)) return;
+    if (muted !== true) await this.runtime.evaluate(audioScripts.EXTERNAL_MUTE_SCRIPT);
+    if (this.isCurrent(generation)) this.muteInstalled = true;
+  }
+
+  private async readBackend(web: TrackState | null, generation: number, revision: number): Promise<ExternalAudioPayload | null> {
+    const current = () => this.isCurrent(generation) && revision === this.transport.revision;
+    let earlyPayload: ExternalAudioPayload | null = null;
+    if (this.usesPcm()) {
+      const response = await this.request("/state", generation);
+      if (!current()) return null;
+      if (response.ok) earlyPayload = await response.json() as ExternalAudioPayload;
+      if (!current()) return null;
+      if (!this.ignoreHandoffs && earlyPayload?.handoffId && earlyPayload.handoffId !== this.lastHandoffId) {
+        this.lastHandoffId = earlyPayload.handoffId;
+        if (earlyPayload.handoffFrom === this.lastWebTrackId || earlyPayload.trackId === web?.trackId) {
+          this.handoff = { from: earlyPayload.handoffFrom || "", to: String(earlyPayload.trackId || "") };
+          this.preload.clear();
+          this.alternateTrack = this.preload.alternate;
+          this.webClockPosition = null;
+          this.webClockTarget = null;
+          if (web?.trackId === this.handoff.from) {
+            const adopted = await this.runtime.adopt(this.handoff.from, this.handoff.to);
+            if (!current()) return null;
+            if (!adopted) {
+              await this.loadFromWeb({ ...web, position: 0 }, this.shouldAutoplay(web), generation);
+              return null;
+            }
+          }
+        }
+      }
+    }
+    if (this.handoff && web?.trackId === this.handoff.to) {
+      this.lastWebTrackId = web.trackId;
+      this.handoff = null;
+    } else if (this.handoff && web?.trackId && web.trackId !== this.handoff.from) {
+      this.handoff = null;
+    }
+    if (!this.handoff && web?.trackId && web.trackId !== this.lastWebTrackId) {
+      if (web.trackId === this.state.trackId) {
+        this.lastWebTrackId = web.trackId;
+      } else {
+        await this.loadFromWeb(web, this.shouldAutoplay(web), generation);
+        if (!current()) return null;
+        earlyPayload = null;
+      }
+    }
+    if (earlyPayload) return earlyPayload;
+    const response = await this.request("/state", generation);
+    if (!current()) return null;
+    if (!response.ok) {
+      const failure = await response.json() as { error?: string };
+      throw new Error(failure.error || `${this.options.name} state failed: ${response.status}`);
+    }
+    return await response.json() as ExternalAudioPayload;
+  }
+
+  private async syncPosition(next: TrackState, web: TrackState | null, pcm: boolean, generation: number): Promise<void> {
+    // 网页的进度条也是 div[role=slider]，拖完没有事件可听，只能靠快照发现。
+    // 只在两边同一首且都在播时对账——暂停中 seek 会把刚按住的 外部播放器 拽走；
+    // position 为 0 视作读不到进度（页面还没量出来），否则会把 外部播放器 甩回开头。
+    const revision = this.transport.revision;
+    if (!pcm && !this.alternateTrack && next.active && web?.canSeek && web.trackId && web.trackId === next.trackId
+      && next.playbackStatus === "Playing" && web.playbackStatus === "Playing"
+      && web.position > 0 && Math.abs(web.position - next.position) > SEEK_EPSILON) {
+      await this.request("/command", generation, { action: "setposition", value: Math.round(web.position * 1_000_000) });
+      if (!this.isCurrent(generation) || revision !== this.transport.revision) return;
+      next.position = web.position;
+    }
+    if (pcm && next.playbackStatus !== "Stopped" && web?.trackId === next.trackId && web.canSeek && !this.handoff) {
+      const moved = this.webClockPosition !== null && Math.abs(web.position - this.webClockPosition) > SEEK_EPSILON;
+      const acknowledged = this.webClockTarget !== null && Math.abs(web.position - this.webClockTarget) <= SEEK_EPSILON;
+      if (moved && !acknowledged) {
+        this.preload.clear();
+        await this.request("/command", generation, { action: "setposition", value: Math.round(web.position * 1_000_000) });
+        if (!this.isCurrent(generation) || revision !== this.transport.revision) return;
+        next.position = web.position;
+      }
+      if (this.webClockPosition !== null || acknowledged) this.webClockPosition = web.position;
+    }
+  }
+
+  private async syncPage(next: TrackState, web: TrackState | null, payload: ExternalAudioPayload, generation: number): Promise<void> {
+    const revision = this.transport.revision;
+    const error = payload.playbackError || payload.error;
+    this.status = error ? `${this.options.name}：${error}`
+      : this.handoff ? `${this.options.name} 已衔接，等待网页切歌` : `${this.options.name} 已连接${payload.audioDeviceStatus ? `；${payload.audioDeviceStatus}` : ""}`;
+    // 外部播放器 是唯一的音频出口：它停了页面就必须停，否则页面会静音地把整首歌播完再自动
+    // 切歌，新歌又会把暂停中的 外部播放器 拉起来。切歌过渡期不许按停。
+    await this.runtime.evaluate(audioScripts.externalSyncScript(next.playbackStatus === "Playing", !this.transport.awaitingTrack,
+      this.alternateTrack || payload.pcm === true), { userGesture: true });
+    if (!this.isCurrent(generation) || revision !== this.transport.revision) return;
+    if (payload.pcm && web?.trackId === next.trackId && !this.handoff) {
+      const updated = await this.runtime.clock(next.trackId, next.position, next.playbackStatus === "Playing");
+      if (!this.isCurrent(generation) || revision !== this.transport.revision) return;
+      if (updated === true) this.webClockTarget = next.position;
+    }
+  }
+
   private async tick(): Promise<void> {
     if (this.busy || !this.timer) return;
     const fresh = this.refreshPending;
@@ -404,164 +425,59 @@ export class ExternalAudioBridge implements ExternalPlayback {
     const generation = this.generation;
     this.busy = true;
     try {
-      if (!fresh && this.pendingAutoplay > 0) this.pendingAutoplay--;
+      if (!fresh) this.transport.tick();
       if (!(await this.connect(generation)) || !this.isCurrent(generation)) return;
-      const actions = (await tryEvaluateInPlayer(audioScripts.EXTERNAL_CONTROL_POLL_SCRIPT)) as unknown;
+      await this.pollWebControls(generation);
       if (!this.isCurrent(generation)) return;
-      if ((actions as { installed?: boolean } | null)?.installed !== true) {
-        await tryEvaluateInPlayer(audioScripts.EXTERNAL_CONTROL_INSTALL_SCRIPT);
-        if (!this.isCurrent(generation)) return;
-      }
-      const queued = Array.isArray(actions) ? actions : (actions as { actions?: unknown } | null)?.actions;
-      if (Array.isArray(queued)) {
-        for (const action of queued) {
-          if (action === "next" || action === "previous" || action === "playpause") {
-            await this.command({ action });
-            if (!this.isCurrent(generation)) return;
-          }
-        }
-      }
-      // 先静音再读快照：新一首歌的游离 audio 可能这一 tick 才被 Howler 拿出来。
-      const muted = this.muteInstalled ? await tryEvaluateInPlayer(audioScripts.EXTERNAL_MUTE_POLL_SCRIPT) : false;
-      if (!this.isCurrent(generation)) return;
-      if (muted !== true) await tryEvaluateInPlayer(audioScripts.EXTERNAL_MUTE_SCRIPT);
-      this.muteInstalled = true;
-      if (!this.isCurrent(generation)) return;
-      const transportEpoch = this.transportEpoch;
-      const volumeRevision = this.volumeRevision;
+      const transportEpoch = this.transport.revision;
+      const volumeRevision = this.volume.revision;
       const awaitingClock = this.webClockTarget !== null && this.webClockPosition === null;
-      const web = (await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { awaitPromise: true, fresh: fresh || awaitingClock })) as TrackState | null;
+      const web = await this.runtime.snapshot(fresh || awaitingClock);
       if (!this.isCurrent(generation)) return;
-      if (volumeRevision === this.volumeRevision) this.updateWebVolume(web?.volume);
-      let earlyPayload: ExternalAudioPayload | null = null;
-      if (this.usesPcm()) {
-        const response = await this.request("/state", generation);
-        if (!this.isCurrent(generation)) return;
-        if (response.ok) earlyPayload = await response.json() as ExternalAudioPayload;
-        if (!this.isCurrent(generation)) return;
-        if (!this.ignoreHandoffs && earlyPayload?.handoffId && earlyPayload.handoffId !== this.lastHandoffId) {
-          this.lastHandoffId = earlyPayload.handoffId;
-          if (earlyPayload.handoffFrom === this.lastWebTrackId || earlyPayload.trackId === web?.trackId) {
-            this.handoff = { from: earlyPayload.handoffFrom || "", to: String(earlyPayload.trackId || "") };
-            this.clearPreload();
-            this.alternateTrack = this.queuedAlternate;
-            this.webClockPosition = null;
-            this.webClockTarget = null;
-            if (web?.trackId === this.handoff.from) {
-              const adopted = await tryEvaluateInPlayer(crossfadeAdoptScript(this.handoff.from, this.handoff.to));
-              if (!this.isCurrent(generation)) return;
-              if (!adopted) {
-                await this.loadFromWeb({ ...web, position: 0 }, this.shouldAutoplay(web), generation);
-                return;
-              }
-            }
-          }
-        }
-      }
-      if (this.handoff && web?.trackId === this.handoff.to) {
-        this.lastWebTrackId = web.trackId;
-        this.handoff = null;
-      } else if (this.handoff && web?.trackId && web.trackId !== this.handoff.from) {
-        this.handoff = null;
-      }
-      if (!this.handoff && web?.trackId && web.trackId !== this.lastWebTrackId) {
-        if (web.trackId === this.state.trackId) {
-          this.lastWebTrackId = web.trackId;
-        } else {
-          await this.loadFromWeb(web, this.shouldAutoplay(web), generation);
-          if (!this.isCurrent(generation)) return;
-          earlyPayload = null;
-        }
-      }
-      const response = earlyPayload ? null : await this.request("/state", generation);
-      if (!this.isCurrent(generation)) return;
-      if (response && !response.ok) {
-        const failure = await response.json() as { error?: string };
-        throw new Error(failure.error || `${this.options.name} state failed: ${response.status}`);
-      }
-      const payload = earlyPayload ?? (await response!.json()) as ExternalAudioPayload;
-      if (!this.isCurrent(generation)) return;
+      this.volume.observe(web?.volume, volumeRevision);
+      if (transportEpoch !== this.transport.revision) return;
+      const payload = await this.readBackend(web, generation, transportEpoch);
+      if (!payload || !this.isCurrent(generation) || transportEpoch !== this.transport.revision) return;
       const next = normalizeExternalAudioState(payload, web);
       if (Array.isArray(payload.audioDevices)) this.devices = payload.audioDevices;
-      if (payload.queuedTrackId) this.preloadStatus = "下一首已送入解码缓冲";
-      if (payload.error) this.preloadStatus = `预载失败：${payload.error}`;
-      if (next.active && next.volume != null && this.webVolume != null
-        && (this.volumeUpdate || Math.abs(this.webVolume - next.volume) > VOLUME_EPSILON)) {
+      this.preload.observe(payload);
+      if (next.active && this.volume.needsSync(next.volume)) {
         await this.syncVolume(generation);
         if (!this.isCurrent(generation)) return;
-        next.volume = this.webVolume;
+        next.volume = this.volume.value;
       }
-      // 进度同理：网页的进度条也是 div[role=slider]，拖完没有事件可听，只能靠快照发现。
-      // 只在两边同一首且都在播时对账——暂停中 seek 会把刚按住的 外部播放器 拽走；
-      // position 为 0 视作读不到进度（页面还没量出来），否则会把 外部播放器 甩回开头。
-      if (!payload.pcm && !this.alternateTrack && next.active && web?.canSeek && web.trackId && web.trackId === next.trackId
-        && next.playbackStatus === "Playing" && web.playbackStatus === "Playing"
-        && web.position > 0 && Math.abs(web.position - next.position) > SEEK_EPSILON) {
-        await this.request("/command", generation, { action: "setposition", value: Math.round(web.position * 1_000_000) });
-        if (!this.isCurrent(generation)) return;
-        next.position = web.position;
-      }
-      if (payload.pcm && next.playbackStatus !== "Stopped" && web?.trackId === next.trackId && web.canSeek && !this.handoff) {
-        const moved = this.webClockPosition !== null && Math.abs(web.position - this.webClockPosition) > SEEK_EPSILON;
-        const acknowledged = this.webClockTarget !== null && Math.abs(web.position - this.webClockTarget) <= SEEK_EPSILON;
-        if (moved && !acknowledged) {
-          this.clearPreload();
-          await this.request("/command", generation, { action: "setposition", value: Math.round(web.position * 1_000_000) });
-          if (!this.isCurrent(generation)) return;
-          next.position = web.position;
-        }
-        if (this.webClockPosition !== null || acknowledged) this.webClockPosition = web.position;
-      }
-      // 播完和掉轨是两回事：播完时 path 还在，掉轨时辅助进程连 path 都没有了。
-      // 前者往下一首走，后者把原来那首原样接回来，不然 外部播放器 辅助进程重启一次就跳歌。
-      const sameTrack = next.trackId === this.state.trackId && next.trackId === this.lastWebTrackId;
-      if (next.active && !sameTrack) this.retriedPlayback = false;
-      const ended = next.active && sameTrack && this.previousStatus === "Playing" && next.playbackStatus === "Stopped"
-        && !this.stopRequested && !this.pauseRequested && !this.handoff && !this.pendingAutoplay && transportEpoch === this.transportEpoch;
+      if (transportEpoch !== this.transport.revision) return;
+      await this.syncPosition(next, web, !!payload.pcm, generation);
+      if (!this.isCurrent(generation) || transportEpoch !== this.transport.revision) return;
       const resumePosition = next.position || this.state.position;
       const alternatePlaying = this.alternateTrack && this.state.playbackStatus === "Playing";
-      const lost = !next.active && !this.stopRequested && Boolean(web?.trackId) && web?.trackId === this.lastWebTrackId
-        && (!this.retriedPlayback || this.previousStatus !== "Stopped" || this.playRequested)
-        && (web.playbackStatus === "Playing" || this.playRequested || alternatePlaying);
-      if (next.active && next.volume != null && this.webVolume != null) next.volume = this.webVolume;
+      const recovery = this.transport.observe(next, {
+        previous: this.state, web, lastWebId: this.lastWebTrackId,
+        handoff: !!this.handoff, alternatePlaying, interrupted: !!payload.playbackError,
+      });
+      if (next.active && next.volume != null && this.volume.value != null) next.volume = this.volume.value;
       this.state = next;
-      this.previousStatus = next.playbackStatus;
       for (const listener of this.listeners) listener();
-      if (payload.pcm && next.playbackStatus !== "Stopped" && !this.handoff && !this.stopRequested) {
-        await this.updatePreload(next, generation, payload.streamId || "");
+      if (!this.isCurrent(generation) || transportEpoch !== this.transport.revision) return;
+      if (payload.pcm && next.playbackStatus !== "Stopped" && !this.handoff && !this.transport.stopped) {
+        await this.preload.update(next, generation, payload.streamId || "");
         if (!this.isCurrent(generation)) return;
       }
-      if (ended && payload.playbackError) {
-        if (!this.retriedPlayback && web?.trackId === next.trackId) {
-          this.retriedPlayback = true;
-          this.status = `${this.options.name}：${payload.playbackError}，正在尝试续播`;
-          await this.loadFromWeb(web, true, generation, resumePosition);
-          return;
-        }
-      } else if (ended && next.trackId) {
-        const stopAfterTrack = this.options.stopAfterTrack?.();
-        const handled = await this.command({ action: stopAfterTrack ? "pause" : "next" });
+      if (this.transport.revision !== transportEpoch) return;
+      if (recovery === "retry" && web) {
+        this.status = this.options.name + "：" + payload.playbackError + "，正在尝试续播";
+        await this.loadFromWeb(web, true, generation, resumePosition);
+        return;
+      }
+      if (recovery === "advance") {
+        if (this.options.stopAfterTrack?.()) await this.command({ action: "pause" });
+        else await this.executeCommand({ action: "next" }, generation, this.transport.begin("next", next.playbackStatus), true);
         if (!this.isCurrent(generation)) return;
-        if (handled && !stopAfterTrack) this.pendingAutoplay = PENDING_AUTOPLAY_TICKS;
-      } else if (lost && web) {
+      } else if (recovery === "reload" && web) {
         await this.loadFromWeb(web, this.shouldAutoplay(web) || alternatePlaying, generation);
         if (!this.isCurrent(generation)) return;
       }
-      if (next.playbackStatus === "Playing") this.playRequested = false;
-      const error = payload.playbackError || payload.error;
-      this.status = error ? `${this.options.name}：${error}`
-        : this.handoff ? `${this.options.name} 已衔接，等待网页切歌` : `${this.options.name} 已连接${payload.audioDeviceStatus ? `；${payload.audioDeviceStatus}` : ""}`;
-      // 外部播放器 是唯一的音频出口：它停了页面就必须停，否则页面会静音地把整首歌播完再自动
-      // 切歌，新歌又会把暂停中的 外部播放器 拉起来。切歌过渡期（pendingAutoplay）不许按停。
-      await tryEvaluateInPlayer(audioScripts.externalSyncScript(next.playbackStatus === "Playing", this.pendingAutoplay === 0,
-        this.alternateTrack || payload.pcm === true), { userGesture: true });
-      if (!this.isCurrent(generation)) return;
-      if (payload.pcm && web?.trackId === next.trackId && !this.handoff) {
-        const updated = await tryEvaluateInPlayer(crossfadeClockScript(next.trackId, next.position,
-          next.playbackStatus === "Playing"), { awaitPromise: true });
-        if (!this.isCurrent(generation)) return;
-        if (updated === true) this.webClockTarget = next.position;
-      }
+      await this.syncPage(next, web, payload, generation);
     } catch (error) {
       if (!this.isCurrent(generation)) return;
       console.warn(`[NEMusic] ${this.options.name} bridge`, error);
@@ -576,9 +492,7 @@ export class ExternalAudioBridge implements ExternalPlayback {
 
   /** 页面状态自己会撒谎（切歌的瞬间可能还挂着旧的 Paused），外部播放器 的状态才是准的。 */
   private shouldAutoplay(web: TrackState): boolean {
-    return !this.pauseRequested && (this.pendingAutoplay > 0
-      || this.playRequested
-      || (web.playbackStatus === "Playing" && this.state.playbackStatus !== "Paused"));
+    return this.transport.shouldAutoplay(web, this.state.playbackStatus);
   }
 
   private usesPcm(): boolean {
@@ -600,47 +514,47 @@ export class ExternalAudioBridge implements ExternalPlayback {
   }
 
   private async loadFromWeb(web: TrackState, autoplay: boolean, generation: number, resumePosition?: number): Promise<void> {
-    this.clearPreload();
+    this.preload.clear();
     this.handoff = null;
     this.webClockPosition = null;
     this.webClockTarget = null;
-    const transportEpoch = this.transportEpoch;
+    const transportEpoch = this.transport.revision;
     let crossfade: CrossfadeMode = this.options.transitionMode?.() === "none" ? "off" : this.options.crossfade?.() ?? "off";
     let preloadNext = this.options.preloadNext?.() === true;
     if (crossfade !== "off" || preloadNext) {
-      const queue = await tryEvaluateInPlayer(CROSSFADE_QUEUE_SCRIPT) as CrossfadeCandidate | null;
+      const queue = await this.runtime.queue();
       if (!this.isCurrent(generation)) return;
       if (!queue?.eligible || web.loopStatus === "Track" || web.shuffle) { crossfade = "off"; preloadNext = false; }
     }
     if (this.options.holdWebDuringResolution?.() || crossfade !== "off" || preloadNext) {
-      await tryEvaluateInPlayer(audioScripts.externalSyncScript(false, true), { userGesture: true });
+      await this.runtime.evaluate(audioScripts.externalSyncScript(false, true), { userGesture: true });
       if (!this.isCurrent(generation)) return;
     }
     const local = await this.resolveLocal(web.trackId, generation);
     if (!this.isCurrent(generation)) return;
-    const result = local ?? (this.options.resolveTrack
+    const track = local ?? (this.options.resolveTrack
       ? await this.options.resolveTrack(this.options.quality(), this.requests?.signal)
-      : await tryEvaluateInPlayer(downloadScript(this.options.quality()), { awaitPromise: true }));
+      : await this.runtime.download(this.options.quality()));
     if (!this.isCurrent(generation)) return;
-    const track = result as DownloadTrack | null;
     if (!track?.url || (track.source !== "local" && !/^https?:/.test(track.url))) {
       throw new Error(`网易云没有返回可供 ${this.options.name} 播放的音频地址`);
     }
     if (this.options.resolveTrack) {
-      const current = await tryEvaluateInPlayer(SNAPSHOT_SCRIPT, { awaitPromise: true, fresh: true }) as TrackState | null;
+      const current = await this.runtime.snapshot(true);
       if (!this.isCurrent(generation) || current?.trackId !== web.trackId) return;
     }
-    await tryEvaluateInPlayer(audioScripts.EXTERNAL_MUTE_SCRIPT);
+    await this.runtime.evaluate(audioScripts.EXTERNAL_MUTE_SCRIPT);
     if (!this.isCurrent(generation)) return;
-    if (transportEpoch !== this.transportEpoch && this.stopRequested) {
+    if (transportEpoch !== this.transport.revision && this.transport.stopped) {
       this.lastWebTrackId = web.trackId;
       return;
     }
-    if (resumePosition !== undefined && transportEpoch !== this.transportEpoch) return;
+    if (resumePosition !== undefined && transportEpoch !== this.transport.revision) return;
     this.alternateTrack = track.source === "unblock";
     const switchingTrack = this.lastWebTrackId !== "" && this.lastWebTrackId !== web.trackId;
     const pcm = !track.trial && (crossfade !== "off" || preloadNext);
     const position = pcm && switchingTrack ? 0 : resumePosition ?? web.position;
+    const loadEpoch = this.transport.revision;
     const response = await this.request("/load", generation, {
       url: track.url,
       ...this.localPayload(track),
@@ -657,9 +571,9 @@ export class ExternalAudioBridge implements ExternalPlayback {
       crossfadeSeconds: this.options.crossfadeSeconds?.(),
       preloadNext: !track.trial && preloadNext,
       position,
-      autoplay: transportEpoch === this.transportEpoch ? autoplay : this.playRequested,
+      autoplay: transportEpoch === this.transport.revision ? autoplay : this.transport.playRequested,
       // 外部播放器 的初始音量是 100%：不把网页音量带上，从网页切过来就是一声爆音。
-      volume: this.webVolume ?? web.volume,
+      volume: this.volume.value ?? web.volume,
     });
     if (!this.isCurrent(generation)) return;
     if (!response.ok) {
@@ -671,88 +585,11 @@ export class ExternalAudioBridge implements ExternalPlayback {
       throw new Error(message);
     }
     this.lastWebTrackId = web.trackId;
+    // 记下已装载的歌曲，但保留请求发出之后收到的控制命令。
+    if (loadEpoch !== this.transport.revision) return;
     if (pcm && !switchingTrack && resumePosition === undefined) this.webClockPosition = position;
-    this.pendingAutoplay = 0;
-    this.playRequested = false;
-    this.pauseRequested = false;
-    this.stopRequested = false;
+    this.transport.loaded();
     this.ignoreHandoffs = false;
-  }
-
-  private clearPreload(): void {
-    this.preloadEpoch++;
-    this.preloadRequest?.abort();
-    this.preloadRequest = null;
-    this.preloadKey = "";
-    this.preloadDirty = true;
-  }
-
-  private async updatePreload(state: TrackState, generation: number, streamId: string): Promise<void> {
-    if (this.options.stopAfterTrack?.()) { this.preloadStatus = "播完当前歌曲后停止，未预载下一首"; return; }
-    const candidate = await tryEvaluateInPlayer(CROSSFADE_QUEUE_SCRIPT) as CrossfadeCandidate | null;
-    if (!this.isCurrent(generation)) return;
-    if (candidate && !candidate.eligible) {
-      this.preloadStatus = "当前播放模式不支持预载";
-      const web = await tryEvaluateInPlayer(SNAPSHOT_SCRIPT) as TrackState | null;
-      if (this.isCurrent(generation) && web?.trackId === state.trackId) {
-        await this.loadFromWeb({ ...web, position: state.position }, state.playbackStatus === "Playing", generation);
-      }
-      return;
-    }
-    const ahead = Math.max(45, (this.options.crossfadeSeconds?.() ?? 0) * state.rate + 10);
-    const song = candidate?.eligible && candidate.from === state.trackId && state.duration > 0
-      && state.duration - state.position <= ahead && !state.shuffle && state.loopStatus !== "Track" ? candidate.song : null;
-    const key = song ? `${streamId}:${state.trackId}:${song.id}` : "";
-    if (key === this.preloadKey && !this.preloadDirty) return;
-    this.clearPreload();
-    this.preloadKey = key;
-    const epoch = this.preloadEpoch;
-    const revision = ++this.prepareRevision;
-    const cancelled = await this.request("/prepare", generation, { fromTrackId: state.trackId, revision, streamId });
-    if (!this.isCurrent(generation) || epoch !== this.preloadEpoch) return;
-    if (!cancelled.ok) throw new Error("无法更新歌曲衔接队列");
-    const result = await cancelled.json() as { accepted?: boolean; streamId?: string };
-    if (!this.isCurrent(generation) || epoch !== this.preloadEpoch) return;
-    if (!result.accepted) return;
-    streamId = result.streamId || streamId;
-    this.preloadKey = song ? `${streamId}:${state.trackId}:${song.id}` : "";
-    this.preloadDirty = false;
-    if (!song || !this.options.resolveNextTrack || this.stopRequested) {
-      this.preloadStatus = candidate?.song && candidate.from === state.trackId && state.duration - state.position > ahead
-        ? `等待歌曲剩余 ${Math.round(ahead)} 秒时预载` : "没有可预载的下一首";
-      return;
-    }
-    this.preloadStatus = `正在准备下一首：${song.name}`;
-    const controller = new AbortController();
-    this.preloadRequest = controller;
-    void (async () => {
-      const track = await this.resolveLocal(String(song.id), generation)
-        ?? await this.options.resolveNextTrack!(this.options.quality(), song, controller.signal);
-      if (!this.isCurrent(generation) || epoch !== this.preloadEpoch || controller.signal.aborted) return;
-      const current = await tryEvaluateInPlayer(CROSSFADE_QUEUE_SCRIPT) as CrossfadeCandidate | null;
-      if (!this.isCurrent(generation) || epoch !== this.preloadEpoch || !current?.eligible
-        || current.from !== state.trackId || current.song?.id !== song.id || track.trial) return;
-      const response = await this.request("/prepare", generation, {
-        fromTrackId: state.trackId, revision: ++this.prepareRevision, streamId,
-        trackId: String(song.id), url: track.url, title: track.name || song.name,
-        source: track.source,
-        ...this.localPayload(track),
-        artist: track.artist || song.artist, album: track.album || song.album, artUrl: track.cover || song.cover,
-        duration: song.duration, crossfade: this.options.crossfade?.(),
-        transitionMode: this.options.transitionMode?.() ?? "auto",
-        crossfadeSeconds: this.options.crossfadeSeconds?.(),
-        preloadNext: this.options.preloadNext?.() === true,
-      });
-      if (!this.isCurrent(generation) || epoch !== this.preloadEpoch) return;
-      if (!response.ok) throw new Error("下一首预加载失败");
-      this.preloadStatus = `正在缓冲下一首：${song.name}`;
-      this.queuedAlternate = track.source === "unblock";
-    })().catch(error => {
-      if (this.isCurrent(generation) && epoch === this.preloadEpoch && !controller.signal.aborted) {
-        console.warn("[NEMusic] crossfade preload", error);
-        this.preloadStatus = `预载失败：${error instanceof Error ? error.message : String(error)}`;
-      }
-    });
   }
 
   private async stop(resume: boolean, restoreWeb: boolean): Promise<void> {
@@ -764,28 +601,22 @@ export class ExternalAudioBridge implements ExternalPlayback {
     this.token = null;
     this.muteInstalled = false;
     this.lastWebTrackId = "";
-    this.clearPreload();
+    this.preload.clear();
     this.handoff = null;
     this.lastHandoffId = "";
     this.ignoreHandoffs = false;
     this.webClockPosition = null;
     this.webClockTarget = null;
     this.alternateTrack = false;
-    this.pendingAutoplay = 0;
-    this.stopRequested = false;
-    this.playRequested = false;
-    this.previousStatus = "Stopped";
-    this.retriedPlayback = false;
-    this.pauseRequested = false;
     this.state = emptyExternalAudioState();
     if (restoreWeb) {
       try {
-        await tryEvaluateInPlayer(audioScripts.externalUnmuteScript(resume), { userGesture: true });
+        await this.runtime.evaluate(audioScripts.externalUnmuteScript(resume), { userGesture: true });
       } catch {}
     }
     if (endpoint && token) {
       try {
-        await fetch(`${endpoint}/shutdown`, { method: "POST", headers: { "X-NEMusic-Token": token }, keepalive: true });
+        await this.runtime.fetch(`${endpoint}/shutdown`, { method: "POST", headers: { "X-NEMusic-Token": token }, keepalive: true });
       } catch {}
     }
   }

@@ -1,17 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
 import { describe, it } from "node:test";
-import { createContext, runInContext, runInNewContext } from "node:vm";
+import { createContext, runInContext } from "node:vm";
 import type { TrackState } from "../mpris/mpris.ts";
 import * as audioScripts from "./external-audio-player.ts";
-import { emptyExternalAudioState, normalizeExternalAudioState } from "./external-audio-state.ts";
-
-const source = stripTypeScriptTypes(
-  readFileSync(new URL("./external-audio.ts", import.meta.url), "utf8")
-    .replace(/^import .*;\n/gm, "")
-    .replace(/^export /gm, ""),
-);
+import { ExternalAudioBridge } from "./external-audio.ts";
+import type { AudioRuntime } from "./audio-runtime.ts";
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -153,41 +146,24 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
     return { ok: true, json: async () => ({}) };
   };
 
-  const Bridge = runInNewContext(
-    `${source}; ExternalAudioBridge`,
-    {
-      audioScripts,
-      navigator: { platform: "Linux" },
-      window: {
-        setInterval(callback: () => void) {
-          interval = callback;
-          return 1;
-        },
-        clearInterval() {},
-      },
-      console: { warn() {} },
-      AbortController,
-      ffi: () => async () => {
-        await endpointGate;
-        return "http://localhost|test-token";
-      },
-      SNAPSHOT_SCRIPT: "snapshot",
-      CROSSFADE_QUEUE_SCRIPT: "crossfade-queue",
-      crossfadeAdoptScript: (from: string, to: string) => `adopt:${from}:${to}`,
-      crossfadeClockScript: (id: string, position: number, isPlaying: boolean) => `clock:${id}:${position}:${isPlaying}`,
-      downloadScript: () => "download",
-      tryEvaluateInPlayer: evaluate,
-      listenPlaybackState: (listener: typeof playbackListener) => {
-        playbackListener = listener;
-        return () => { playbackListener = null; };
-      },
-      emptyExternalAudioState,
-      normalizeExternalAudioState,
-      fetch,
+  const runtime: AudioRuntime = {
+    isLinux: () => true,
+    setInterval(callback) { interval = callback; return 1; },
+    clearInterval() {},
+    fetch: fetch as unknown as AudioRuntime["fetch"],
+    evaluate,
+    listen: listener => {
+      playbackListener = listener;
+      return () => { playbackListener = null; };
     },
-  ) as new (options: unknown) => TestBridge;
+    snapshot: () => evaluate("snapshot") as ReturnType<AudioRuntime["snapshot"]>,
+    queue: () => evaluate("crossfade-queue") as ReturnType<AudioRuntime["queue"]>,
+    download: () => evaluate("download") as ReturnType<AudioRuntime["download"]>,
+    adopt: (from, to) => evaluate("adopt:" + from + ":" + to),
+    clock: (id, position, playing) => evaluate(["clock", id, position, playing].join(":")),
+  };
 
-  const bridge = new Bridge({
+  const bridge = new ExternalAudioBridge({
     name: options.mpd ? "MPD" : "mpv",
     localDownloads: () => ({ enabled: options.local === true, directory: "/music" }),
     ...(options.mpd ? { configuration: () => ({ host: "music.local", port: 6600, password: "", socket: "" }), supportsRate: false } : {}),
@@ -217,7 +193,7 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
       await commandGate;
       return true;
     },
-  });
+  }, runtime);
 
   return {
     bridge,
@@ -250,15 +226,6 @@ function setup(options: { web?: TrackState | null; mpv?: Payload; resolver?: boo
     lastUnmute: () => evaluations.filter(isUnmute).at(-1) ?? "",
   };
 }
-
-type TestBridge = {
-  subscribe(listener: () => void): () => void;
-  requestRefresh(): void;
-  setEnabled(enabled: boolean, restoreWeb?: boolean): void;
-  command(command: { action: string; value?: number }): Promise<boolean>;
-  snapshot(): TrackState;
-  getStatus(): string;
-};
 
 /** 网页里 Howler 的 html5 audio 是游离节点，DOM 里根本扫不到，所以桩要同时备着两条路。 */
 const scripts: PageScripts = {
@@ -891,6 +858,58 @@ describe("external audio page scripts", () => {
 });
 
 describe("external audio bridge tick", () => {
+  it("ignores a late play acknowledgement after a newer pause", async () => {
+    const player = setup({ mpv: { ...webPlaying, playbackStatus: "Paused" } });
+    player.bridge.setEnabled(true);
+    await flush();
+    const pending = deferred();
+    player.holdRequest("/command", pending.promise);
+    const play = player.bridge.command({ action: "play" });
+    player.holdRequest("/command", null);
+    await player.bridge.command({ action: "pause" });
+    pending.resolve();
+    await play;
+    assert.equal(player.bridge.snapshot().playbackStatus, "Paused");
+    player.bridge.setEnabled(false);
+    await player.bridge.whenStopped();
+  });
+
+  it("keeps stop in effect when a previous next command completes late", async () => {
+    const player = setup({ mpv: webPlaying });
+    player.bridge.setEnabled(true);
+    await flush();
+    const pending = deferred();
+    player.holdWebCommand(pending.promise);
+    const next = player.bridge.command({ action: "next" });
+    await flush();
+    await player.bridge.command({ action: "stop" });
+    pending.resolve();
+    await next;
+    player.setMpv({ active: false, playbackStatus: "Stopped" });
+    player.tick();
+    await flush();
+    assert.equal(player.loads.length, 1);
+    assert.equal(player.lastSync(), player.scripts.sync(false, true));
+    player.bridge.setEnabled(false);
+    await player.bridge.whenStopped();
+  });
+
+  it("keeps stop in effect when an earlier load responds after the command", async () => {
+    const player = setup({ resolver: true, mpv: { ...webPlaying } });
+    const load = deferred();
+    player.holdRequest("/load", load.promise);
+    player.bridge.setEnabled(true);
+    await flush();
+    assert.equal(player.requests.at(-1)?.url.endsWith("/load"), true);
+    assert.equal(await player.bridge.command({ action: "stop" }), true);
+    player.setMpv({ active: false, playbackStatus: "Stopped", trackId: "t1" });
+    load.resolve();
+    await flush();
+    player.bridge.setEnabled(false, false);
+    await flush();
+    assert.equal(player.requests.filter(r => r.url.endsWith("/load")).length, 1);
+  });
+
   it("discards a match when the webpage switches songs during resolution", async () => {
     const player = setup({ resolver: true });
     const pending = deferred();
